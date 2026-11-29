@@ -821,6 +821,10 @@ DEFAULT_GESTURES = {
 class RedmiNeoDaemon:
     DSP_SETTLE_SEC = 0.9
     POLL_QUIET_AFTER_WRITE_SEC = 2.2
+    # Keep idle RCSP RFCOMM polling gentle (headset pushes 0xF4/0x0E changes)
+    # so 10-packet RFCOMM bursts do not contend with A2DP ACL audio frames.
+    LIVE_POLL_INTERVAL_SEC = 12.0
+    LIVE_POLL_GAP_SEC = 0.06
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -1408,7 +1412,7 @@ class RedmiNeoDaemon:
                 (protocol.build_get_config, protocol.CFG_GESTURES),
                 (protocol.build_get_config, protocol.CFG_ANC_CYCLE),
             ]
-        self._send_reads(reqs, gap=0.02)
+        self._send_reads(reqs, gap=self.LIVE_POLL_GAP_SEC)
 
     def _query_initial_device_state(self) -> None:
         """Sends initial RCSP queries after connecting/authenticating."""
@@ -1591,7 +1595,7 @@ class RedmiNeoDaemon:
                     queried_fallback = True
                     self._query_initial_device_state()
                 elif self._rfcomm_authenticated:
-                    if (now - last_live_poll >= 1.5) and (now - self._last_write_ts >= self.POLL_QUIET_AFTER_WRITE_SEC):
+                    if (now - last_live_poll >= self.LIVE_POLL_INTERVAL_SEC) and (now - self._last_write_ts >= self.POLL_QUIET_AFTER_WRITE_SEC):
                         last_live_poll = now
                         poll_tick += 1
                         self._query_live_status(full=(poll_tick % 4 == 0))
