@@ -15,7 +15,7 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 import struct
 from typing import Any, Callable
@@ -195,6 +195,7 @@ BYTE_TO_ANC_CYCLE = {
 
 SAFER_BLOCK_SIZE = 16
 SAFER_PATTERN = 0x9999
+SAFER_XOR_FLAGS: tuple[bool, ...] = tuple(bool(SAFER_PATTERN & (1 << i)) for i in range(SAFER_BLOCK_SIZE))
 SAFER_SEQ = bytes([
     0x11, 0x22, 0x33, 0x33, 0x22, 0x11, 0x11, 0x22,
     0x33, 0x33, 0x22, 0x11, 0x11, 0x22, 0x33, 0x33,
@@ -241,7 +242,7 @@ SAFER_BIAS = tuple(
 
 
 def _safer_xor_bit(i: int) -> bool:
-    return bool(SAFER_PATTERN & (1 << i))
+    return SAFER_XOR_FLAGS[i]
 
 
 def _rotl8_3(value: int) -> int:
@@ -249,7 +250,7 @@ def _rotl8_3(value: int) -> int:
 
 
 def _safer_combine(value: int, other: int, i: int) -> int:
-    return (value ^ other) if _safer_xor_bit(i) else (value + other) & 0xFF
+    return (value ^ other) if SAFER_XOR_FLAGS[i] else (value + other) & 0xFF
 
 
 def safer_generate_subkeys(key: bytes = SAFER_SEQ) -> list[list[int]]:
@@ -278,15 +279,24 @@ def safer_encrypt(plaintext: bytes, key: bytes = SAFER_SEQ) -> bytes:
         raise ValueError("SAFER+ requires 16-byte block and 16-byte key")
     keys = safer_generate_subkeys(key)
     block = list(plaintext)
+    xor_flags = SAFER_XOR_FLAGS
 
     for round_index in range(8):
         if round_index == 2:
-            block = [_safer_combine(block[i], plaintext[i], i) for i in range(SAFER_BLOCK_SIZE)]
+            block = [
+                (block[i] ^ plaintext[i]) if xor_flags[i] else (block[i] + plaintext[i]) & 0xFF
+                for i in range(SAFER_BLOCK_SIZE)
+            ]
 
-        block = [_safer_combine(block[i], keys[2 * round_index][i], i) for i in range(SAFER_BLOCK_SIZE)]
-        block = [SAFER_EXP[b] if _safer_xor_bit(i) else SAFER_LOG[b] for i, b in enumerate(block)]
+        k_even = keys[2 * round_index]
         block = [
-            (keys[2 * round_index + 1][i] + b) & 0xFF if _safer_xor_bit(i) else (keys[2 * round_index + 1][i] ^ b)
+            (block[i] ^ k_even[i]) if xor_flags[i] else (block[i] + k_even[i]) & 0xFF
+            for i in range(SAFER_BLOCK_SIZE)
+        ]
+        block = [SAFER_EXP[b] if xor_flags[i] else SAFER_LOG[b] for i, b in enumerate(block)]
+        k_odd = keys[2 * round_index + 1]
+        block = [
+            (k_odd[i] + b) & 0xFF if xor_flags[i] else (k_odd[i] ^ b)
             for i, b in enumerate(block)
         ]
         block = [
@@ -294,8 +304,9 @@ def safer_encrypt(plaintext: bytes, key: bytes = SAFER_SEQ) -> bytes:
             for i in range(SAFER_BLOCK_SIZE)
         ]
 
+    k_last = keys[16]
     block = [
-        (keys[16][i] ^ b) if _safer_xor_bit(i) else ((keys[16][i] + b) & 0xFF)
+        (k_last[i] ^ b) if xor_flags[i] else ((k_last[i] + b) & 0xFF)
         for i, b in enumerate(block)
     ]
     return bytes(block)
@@ -308,7 +319,20 @@ def safer_challenge_response(challenge: bytes) -> bytes:
 
 # ── RCSP Frame Encoding / Decoding ──
 
-@dataclass
+_HEADER_STRUCT = struct.Struct(">BBH")
+_UINT32_BE = struct.Struct(">I")
+_VID_PID_BE = struct.Struct(">HH")
+_FASTPAIR_RING_STRUCT = struct.Struct(">BBHBB")
+
+
+def _clean_device_string(raw: bytes, max_len: int = 128) -> str:
+    """Decodes an untrusted device string, stripping control chars and bounding length."""
+    text = raw.decode("utf-8", errors="ignore")
+    cleaned = "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+    return cleaned[:max_len]
+
+
+@dataclass(slots=True, frozen=True)
 class RcspPacket:
     flags: int
     opcode: int
@@ -348,7 +372,7 @@ class RcspPacket:
 
 
 def build_frame(flags: int, opcode: int, body: bytes) -> bytes:
-    header = FRAME_HEAD + struct.pack(">BBH", flags & 0xFF, opcode & 0xFF, len(body))
+    header = FRAME_HEAD + _HEADER_STRUCT.pack(flags & 0xFF, opcode & 0xFF, len(body))
     return header + body + bytes([FRAME_TAIL])
 
 
@@ -367,7 +391,7 @@ def parse_frame(frame: bytes) -> RcspPacket | None:
         return None
     if frame[:3] != FRAME_HEAD or frame[-1] != FRAME_TAIL:
         return None
-    flags, opcode, length = struct.unpack(">BBH", frame[3:7])
+    flags, opcode, length = _HEADER_STRUCT.unpack_from(frame, 3)
     if len(frame) != 7 + length + 1:
         return None
     return RcspPacket(flags=flags, opcode=opcode, body=frame[7 : 7 + length])
@@ -396,7 +420,7 @@ class RcspStreamParser:
                 del self._buf[:idx]
             if len(self._buf) < 8:
                 break
-            flags, opcode, length = struct.unpack(">BBH", self._buf[3:7])
+            flags, opcode, length = _HEADER_STRUCT.unpack_from(self._buf, 3)
             if length > 2048:
                 del self._buf[:3]
                 continue
@@ -427,11 +451,13 @@ class CommandAuthSession:
         self.expected_response = safer_challenge_response(self.challenge)
         self.stage = "idle"
         self.authenticated = False
+        self.peer_verified = False
         self.failed_reason: str | None = None
 
     def start(self) -> bytes:
         self.stage = "wait_50_resp"
         self.authenticated = False
+        self.peer_verified = False
         self.failed_reason = None
         seq = self._next_seq()
         return build_request(OP_AUTH_CHALLENGE, seq, b"\x01" + self.challenge)
@@ -442,6 +468,7 @@ class CommandAuthSession:
         if pkt.opcode == OP_AUTH_CHALLENGE and pkt.is_response:
             payload = pkt.payload
             if len(payload) >= 17 and payload[0] == 0x01:
+                self.peer_verified = payload[1:17] == self.expected_response
                 self.stage = "wait_peer_50"
                 seq = self._next_seq()
                 replies.append(build_request(OP_AUTH_CONFIRM, seq, b"\x01\x00"))
@@ -478,7 +505,7 @@ class CommandAuthSession:
 # ── Command Builders ──
 
 def build_get_device_info(seq: int, mask: int = 0xFFFFFFFF) -> bytes:
-    return build_request(OP_GET_DEVICE_INFO, seq, struct.pack(">I", mask & 0xFFFFFFFF))
+    return build_request(OP_GET_DEVICE_INFO, seq, _UINT32_BE.pack(mask & 0xFFFFFFFF))
 
 
 def build_get_device_info_mask(seq: int, bit: int) -> bytes:
@@ -690,12 +717,9 @@ def parse_device_info_tlvs(payload: bytes) -> dict[str, Any]:
     info: dict[str, Any] = {}
     for tlv_type, val in parse_tlvs(payload):
         if tlv_type == 0x00 and val:
-            try:
-                name = val.decode("utf-8", errors="ignore").strip("\x00").strip()
-                if name:
-                    info["device_reported_name"] = name
-            except Exception:
-                pass
+            name = _clean_device_string(val)
+            if name:
+                info["device_reported_name"] = name
         elif tlv_type == 0x01 and len(val) >= 2:
             b0, b1 = val[0], val[1]
             info["firmware"] = f"{(b0 >> 4) & 0xF}.{b0 & 0xF}.{(b1 >> 4) & 0xF}.{b1 & 0xF}"
@@ -704,7 +728,7 @@ def parse_device_info_tlvs(payload: bytes) -> dict[str, Any]:
             for k, v in batt.items():
                 info.setdefault(k, v)
         elif tlv_type == 0x03 and len(val) >= 4:
-            vid, pid = struct.unpack(">HH", val[:4])
+            vid, pid = _VID_PID_BE.unpack_from(val, 0)
             info["vid"] = f"{vid:04x}"
             info["pid"] = f"{pid:04x}"
         elif tlv_type == 0x04 and len(val) >= 1:
@@ -827,12 +851,9 @@ def parse_config_records(payload: bytes) -> dict[str, Any]:
             updates["adaptive_anc"] = val[0] == 0x01
 
         elif cfg_id == CFG_SERIAL_NUMBER and val:
-            try:
-                sn = val.decode("utf-8", errors="ignore").strip("\x00").strip()
-                if sn:
-                    updates["serial_number"] = sn
-            except Exception:
-                pass
+            sn = _clean_device_string(val)
+            if sn:
+                updates["serial_number"] = sn
 
         elif cfg_id == CFG_GAME_MODE and len(val) >= 1:
             updates["game_mode"] = val[0] == 0x01
@@ -873,7 +894,7 @@ def build_fastpair_ring(ringing: bool, timeout_sec: int = 30) -> bytes:
     """Builds a Google Fast Pair Message Stream Device Action -> Ring (Group 0x04, Code 0x01)."""
     action_byte = 0x03 if ringing else 0x00
     t_sec = max(0, min(255, int(timeout_sec))) if ringing else 0x00
-    return struct.pack(">BBHBB", 0x04, 0x01, 2, action_byte, t_sec)
+    return _FASTPAIR_RING_STRUCT.pack(0x04, 0x01, 2, action_byte, t_sec)
 
 
 class FastPairStreamParser:
@@ -890,7 +911,7 @@ class FastPairStreamParser:
             del self._buf[:-516]
         updates: dict[str, Any] = {}
         while len(self._buf) >= 4:
-            group, code, length = struct.unpack(">BBH", self._buf[:4])
+            group, code, length = _HEADER_STRUCT.unpack_from(self._buf, 0)
             if length > 512:
                 del self._buf[0]
                 continue

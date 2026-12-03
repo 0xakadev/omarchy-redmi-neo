@@ -27,6 +27,7 @@
   "cable.default_active": "Active Output",
   "cable.set_default": "Set Output",
   "cable.volume": "Volume",
+  "cable.muted": "MUTE",
   "section.anc": "Noise Control",
   "anc.usb_unavailable": "Off on USB-C",
   "eq.usb_unavailable": "Balanced on USB-C",

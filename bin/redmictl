@@ -20,8 +20,13 @@ Usage:
   redmictl find <on|off>
   redmictl gesture <single|double|triple|long> <action>
   redmictl anc-cycle <all|anc_trans|anc_off|trans_off>
+  redmictl usb-volume <0..100>
+  redmictl usb-mute [on|off]
+  redmictl usb-set-default
   redmictl use <MAC>
   redmictl scan
+  redmictl watch
+  redmictl --help
 """
 
 from __future__ import annotations
@@ -70,7 +75,7 @@ def ensure_daemon_running(sock_path: Path) -> None:
                     s.close()
                 except Exception:
                     pass
-        time.sleep(0.05)
+        time.sleep(0.025)
 
 
 def send_request(req: dict[str, Any], timeout: float = 14.0) -> dict[str, Any]:
@@ -107,6 +112,46 @@ def send_request(req: dict[str, Any], timeout: float = 14.0) -> dict[str, Any]:
     return {"connected": False, "error": "Daemon unreachable"}
 
 
+def stream_watch() -> int:
+    """Connects to redmid and prints live NDJSON state updates until interrupted."""
+    sock_path = runtime_socket_path()
+    for attempt in range(2):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(5.0)
+            s.connect(str(sock_path))
+            s.settimeout(None)
+            s.sendall(b'{"cmd":"subscribe"}\n')
+            buf = bytearray()
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    return 0
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+                    del buf[: nl + 1]
+                    if line:
+                        print(line, flush=True)
+        except KeyboardInterrupt:
+            return 0
+        except OSError as exc:
+            if attempt == 0:
+                ensure_daemon_running(sock_path)
+                continue
+            print(json.dumps({"connected": False, "error": f"Daemon unreachable: {exc}"}, separators=(",", ":")))
+            return 1
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return 1
+
+
 def _parse_bool(val: str) -> bool:
     return val.strip().lower() in ("1", "true", "on", "yes", "enable", "enabled")
 
@@ -119,8 +164,14 @@ def build_command_from_argv(argv: list[str]) -> dict[str, Any]:
     if cmd in ("state", "poll", "scan", "eq-reset", "usb-set-default", "quit"):
         return {"cmd": cmd}
 
-    if cmd == "usb-volume" and len(argv) >= 2:
-        return {"cmd": "usb-volume", "volume": int(round(float(argv[1])))}
+    if cmd == "usb-volume":
+        if len(argv) < 2:
+            raise ValueError("Missing volume percentage for 'usb-volume'")
+        try:
+            vol = int(round(float(argv[1])))
+        except ValueError as exc:
+            raise ValueError(f"Invalid USB volume '{argv[1]}': expected a number 0..100") from exc
+        return {"cmd": "usb-volume", "volume": vol}
 
     if cmd == "usb-mute":
         if len(argv) >= 2:
@@ -133,48 +184,78 @@ def build_command_from_argv(argv: list[str]) -> dict[str, Any]:
             req["mac"] = argv[1].strip().upper()
         return req
 
-    if cmd == "use" and len(argv) >= 2:
+    if cmd == "use":
+        if len(argv) < 2 or not argv[1].strip():
+            raise ValueError("Missing MAC address for 'use'")
         return {"cmd": "use", "mac": argv[1].strip().upper()}
 
-    if cmd == "anc" and len(argv) >= 2:
+    if cmd == "anc":
+        if len(argv) < 2:
+            raise ValueError("Missing mode for 'anc' (expected off|anc|transparency|cycle)")
         mode = argv[1].strip().lower()
         if mode == "on":
             mode = "anc"
         return {"cmd": "anc", "mode": mode}
 
-    if cmd in ("anc-level", "trans-level") and len(argv) >= 2:
+    if cmd in ("anc-level", "trans-level"):
+        if len(argv) < 2:
+            raise ValueError(f"Missing level for '{cmd}'")
         return {"cmd": cmd, "level": argv[1].strip().lower()}
 
-    if cmd in ("adaptive-anc", "multipoint", "game-mode", "auto-answer", "ear-detection", "find") and len(argv) >= 2:
+    if cmd in ("adaptive-anc", "multipoint", "game-mode", "auto-answer", "ear-detection", "find"):
+        if len(argv) < 2:
+            raise ValueError(f"Missing <on|off> value for '{cmd}'")
         return {"cmd": cmd, "enabled": _parse_bool(argv[1])}
 
-    if cmd == "eq" and len(argv) >= 2:
+    if cmd == "eq":
+        if len(argv) < 2:
+            raise ValueError("Missing preset for 'eq'")
         return {"cmd": "eq", "preset": argv[1].strip().lower()}
 
-    if cmd == "eq-bands" and len(argv) >= 2:
+    if cmd == "eq-bands":
+        if len(argv) < 2:
+            raise ValueError("Missing band gains for 'eq-bands'")
         raw_arg = " ".join(argv[1:]).replace(",", " ")
         parts = [p for p in raw_arg.split() if p]
-        bands = [int(round(float(x))) for x in parts[:10]]
+        if not parts:
+            raise ValueError("Missing band gains for 'eq-bands'")
+        try:
+            bands = [int(round(float(x))) for x in parts[:10]]
+        except ValueError as exc:
+            raise ValueError("Invalid EQ band gain; expected numbers between -6 and 6") from exc
         while len(bands) < 10:
             bands.append(0)
         return {"cmd": "eq-bands", "bands": bands}
 
-    if cmd == "gesture" and len(argv) >= 3:
+    if cmd == "gesture":
+        if len(argv) < 3:
+            raise ValueError("Usage: redmictl gesture <single|double|triple|long> <action>")
         return {
             "cmd": "gesture",
             "slot": argv[1].strip().lower(),
             "action": argv[2].strip().lower(),
         }
 
-    if cmd == "anc-cycle" and len(argv) >= 2:
+    if cmd == "anc-cycle":
+        if len(argv) < 2:
+            raise ValueError("Missing mode for 'anc-cycle'")
         return {"cmd": "anc-cycle", "mode": argv[1].strip().lower()}
 
-    return {"cmd": "state"}
+    raise ValueError(f"Unknown command: {cmd}")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    req = build_command_from_argv(args)
+    if args and args[0].strip().lower() in ("-h", "--help", "help"):
+        print((__doc__ or "").strip())
+        return 0
+    if args and args[0].strip().lower() in ("watch", "subscribe"):
+        return stream_watch()
+    try:
+        req = build_command_from_argv(args)
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, separators=(",", ":")))
+        return 2
     resp = send_request(req)
     print(json.dumps(resp, separators=(",", ":")))
     return 0

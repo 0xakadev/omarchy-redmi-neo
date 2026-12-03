@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit and regression test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TITLE="v${TAG#v}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists."
+            exit 0
+          fi
+          git tag -l --format='%(contents)' "${TAG}" > /tmp/release-notes.md
+          if [ -s /tmp/release-notes.md ]; then
+            gh release create "${TAG}" --verify-tag --title "${TITLE}" --notes-file /tmp/release-notes.md
+          else
+            gh release create "${TAG}" --verify-tag --title "${TITLE}" --generate-notes
+          fi

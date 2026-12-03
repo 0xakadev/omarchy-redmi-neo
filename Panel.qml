@@ -69,9 +69,12 @@ Panel {
   property bool showGestures: false
   property int writeGen: 0
   property double lastWriteMs: 0
-  property var cmdQueue: []
+  property var pendingCmds: []
+  property var ctlQueue: []
 
   readonly property string ctlBin: Qt.resolvedUrl("bin/redmictl").toString().replace(/^file:\/\//, "")
+  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || ""
+  readonly property string sockPath: runtimeDir !== "" ? (runtimeDir + "/redmi-neo.sock") : ""
   readonly property color fgColor: bar ? bar.foreground : Commons.Color.foreground
   readonly property color accColor: Commons.Color.accent
   readonly property color urgColor: bar ? bar.urgent : Commons.Color.urgent
@@ -88,6 +91,187 @@ Panel {
     return strings.t(key);
   }
 
+  readonly property var ancOpts: { void strings.language; return Model.ancOptions(panel.tr); }
+  readonly property var ancLevelOpts: { void strings.language; return Model.ancLevelOptions(panel.tr); }
+  readonly property var transLevelOpts: { void strings.language; return Model.transLevelOptions(panel.tr); }
+  readonly property var eqOpts: { void strings.language; return Model.eqOptions(panel.tr); }
+  readonly property var gestureSlotOpts: { void strings.language; return Model.gestureSlots(panel.tr); }
+  readonly property var ancCycleOpts: { void strings.language; return Model.ancCycleOptions(panel.tr); }
+
+  component SectionHeaderRow: Item {
+    id: sectionRow
+    property string title: ""
+    property string hint: ""
+    property bool showHint: false
+    property color foreground: panel.fgColor
+    property color hintColor: panel.dimColor
+    property string fontFamily: panel.fontFam
+
+    width: parent.width
+    height: Math.max(hdr.implicitHeight, hintTxt.implicitHeight)
+
+    PanelSectionHeader {
+      id: hdr
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      text: Model.neutralizeMarkup(sectionRow.title)
+      foreground: sectionRow.foreground
+      fontFamily: sectionRow.fontFamily
+    }
+
+    Text {
+      id: hintTxt
+      textFormat: Text.PlainText
+      visible: sectionRow.showHint && sectionRow.hint !== ""
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      text: Model.neutralizeMarkup(sectionRow.hint)
+      color: sectionRow.hintColor
+      font.family: sectionRow.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+  }
+
+  component HorizontalChipScroller: Column {
+    id: scroller
+    property var options: []
+    property string value: ""
+    property color foreground: panel.fgColor
+    property color accent: panel.accColor
+    property string fontFamily: panel.fontFam
+
+    signal changed(string value)
+
+    width: parent.width
+    spacing: Style.space(5)
+
+    Flickable {
+      id: chipFlick
+      width: parent.width
+      height: chipBtnGroup.implicitHeight
+      contentWidth: Math.max(width, chipBtnGroup.implicitWidth)
+      contentHeight: height
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.HorizontalFlick
+      interactive: contentWidth > width
+
+      WheelHandler {
+        onWheel: function(event) {
+          if (chipFlick.contentWidth <= chipFlick.width) return;
+          var delta = event.angleDelta.x !== 0 ? event.angleDelta.x : event.angleDelta.y;
+          var maxScroll = Math.max(0, chipFlick.contentWidth - chipFlick.width);
+          chipFlick.contentX = Math.max(0, Math.min(maxScroll, chipFlick.contentX - delta * 0.5));
+          event.accepted = true;
+        }
+      }
+
+      ButtonGroup {
+        id: chipBtnGroup
+        spacing: Style.spacing.xs
+        options: scroller.options
+        value: scroller.value
+        foreground: scroller.foreground
+        accent: scroller.accent
+        fontFamily: scroller.fontFamily
+        onChanged: function(v) { scroller.changed(v); }
+      }
+    }
+
+    Rectangle {
+      id: chipScrollTrack
+      visible: chipFlick.contentWidth > chipFlick.width
+      width: parent.width
+      height: Style.space(5)
+      radius: height / 2
+      color: Qt.rgba(scroller.foreground.r, scroller.foreground.g, scroller.foreground.b, 0.14)
+
+      Rectangle {
+        id: chipScrollThumb
+        width: parent.width * Math.max(0.2, Math.min(1, chipFlick.width / Math.max(1, chipFlick.contentWidth)))
+        height: parent.height
+        radius: parent.radius
+        x: (parent.width - width) * (chipFlick.contentX / Math.max(1, chipFlick.contentWidth - chipFlick.width))
+        color: scroller.accent
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        anchors.topMargin: -Style.space(4)
+        anchors.bottomMargin: -Style.space(4)
+        function seekTo(mouseX) {
+          var maxScroll = Math.max(0, chipFlick.contentWidth - chipFlick.width);
+          var ratio = Math.max(0, Math.min(1, (mouseX - chipScrollThumb.width / 2) / Math.max(1, chipScrollTrack.width - chipScrollThumb.width)));
+          chipFlick.contentX = ratio * maxScroll;
+        }
+        onPressed: function(mouse) { seekTo(mouse.x); }
+        onPositionChanged: function(mouse) { if (pressed) seekTo(mouse.x); }
+      }
+    }
+  }
+
+  function applyParsedState(s) {
+    if (!s || typeof s !== "object") return;
+    if (s.connected !== undefined) panel.connected = Boolean(s.connected);
+    if (s.bluetooth_connected !== undefined) panel.bluetoothConnected = Boolean(s.bluetooth_connected);
+    if (s.usb_connected !== undefined) panel.usbConnected = Boolean(s.usb_connected);
+    if (s.connection_type) panel.connectionType = String(s.connection_type);
+    if (s.rcsp_connected !== undefined) panel.rcspConnected = Boolean(s.rcsp_connected);
+    if (s.connecting !== undefined) panel.connecting = Boolean(s.connecting);
+    if (s.name) panel.deviceName = Model.neutralizeMarkup(s.name);
+    if (s.mac !== undefined) panel.deviceMac = Model.neutralizeMarkup(s.mac || "");
+    if (s.sale_model) panel.saleModel = Model.neutralizeMarkup(s.sale_model);
+    panel.firmware = s.firmware ? Model.neutralizeMarkup(s.firmware) : "";
+
+    panel.battery = (s.battery !== null && s.battery !== undefined) ? Number(s.battery) : -1;
+    panel.charging = Boolean(s.charging);
+    panel.batterySource = Model.neutralizeMarkup(s.battery_source || "");
+    panel.batteryLeft = (s.battery_left !== null && s.battery_left !== undefined) ? Number(s.battery_left) : -1;
+    panel.batteryRight = (s.battery_right !== null && s.battery_right !== undefined) ? Number(s.battery_right) : -1;
+    panel.batteryCase = (s.battery_case !== null && s.battery_case !== undefined) ? Number(s.battery_case) : -1;
+
+    panel.codec = s.codec ? Model.neutralizeMarkup(s.codec) : "";
+    panel.profile = s.profile ? Model.neutralizeMarkup(s.profile) : "";
+    panel.usbMaxPower = s.usb_max_power ? Model.neutralizeMarkup(s.usb_max_power) : "";
+    panel.usbSerial = s.usb_serial ? Model.neutralizeMarkup(s.usb_serial) : "";
+    panel.usbSinkName = s.usb_sink_name ? Model.neutralizeMarkup(s.usb_sink_name) : "";
+    panel.usbVolume = (s.usb_volume !== null && s.usb_volume !== undefined) ? Number(s.usb_volume) : -1;
+    panel.usbMuted = Boolean(s.usb_muted);
+    panel.usbDefaultAudio = Boolean(s.usb_default_audio);
+
+    if (s.anc) panel.anc = String(s.anc);
+    if (s.anc_available !== undefined) panel.ancAvailable = Boolean(s.anc_available);
+    if (s.anc_level) panel.ancLevel = String(s.anc_level);
+    if (s.trans_level) panel.transLevel = String(s.trans_level);
+    if (s.adaptive_anc !== undefined) panel.adaptiveAnc = Boolean(s.adaptive_anc);
+
+    if (s.eq) panel.eq = String(s.eq);
+    if (s.eq_available !== undefined) panel.eqAvailable = Boolean(s.eq_available);
+    if (Array.isArray(s.eq_bands) && s.eq_bands.length === 10) {
+      var nextBands = s.eq_bands.map(function(v) { return Math.round(Number(v) || 0); });
+      if (!Model.arraysEqual(panel.eqBands, nextBands)) {
+        panel.eqBands = nextBands;
+      }
+    }
+    if (Array.isArray(s.eq_frequencies) && s.eq_frequencies.length === 10) {
+      if (!Model.arraysEqual(panel.eqFrequencies, s.eq_frequencies)) {
+        panel.eqFrequencies = s.eq_frequencies;
+      }
+    }
+
+    if (s.multipoint !== undefined) panel.multipoint = Boolean(s.multipoint);
+    if (s.game_mode !== undefined) panel.gameMode = Boolean(s.game_mode);
+    if (s.auto_answer !== undefined) panel.autoAnswer = Boolean(s.auto_answer);
+    if (s.finding !== undefined) panel.finding = Boolean(s.finding);
+    if (s.gestures && typeof s.gestures === "object") {
+      if (!Model.gesturesEqual(panel.gestures, s.gestures)) {
+        panel.gestures = s.gestures;
+      }
+    }
+    if (s.anc_cycle) panel.ancCycle = String(s.anc_cycle);
+    panel.errorText = s.error ? Model.neutralizeMarkup(s.error) : "";
+  }
+
   function applyState(raw) {
     var trimmed = (raw || "").trim();
     if (!trimmed) return;
@@ -95,61 +279,33 @@ Panel {
     var lastLine = lines[lines.length - 1].trim();
     if (!lastLine) return;
     try {
-      var s = JSON.parse(lastLine);
-      if (s.connected !== undefined) panel.connected = Boolean(s.connected);
-      if (s.bluetooth_connected !== undefined) panel.bluetoothConnected = Boolean(s.bluetooth_connected);
-      if (s.usb_connected !== undefined) panel.usbConnected = Boolean(s.usb_connected);
-      if (s.connection_type) panel.connectionType = String(s.connection_type);
-      if (s.rcsp_connected !== undefined) panel.rcspConnected = Boolean(s.rcsp_connected);
-      if (s.connecting !== undefined) panel.connecting = Boolean(s.connecting);
-      if (s.name) panel.deviceName = Model.neutralizeMarkup(s.name);
-      if (s.mac !== undefined) panel.deviceMac = Model.neutralizeMarkup(s.mac || "");
-      if (s.sale_model) panel.saleModel = Model.neutralizeMarkup(s.sale_model);
-      panel.firmware = s.firmware ? Model.neutralizeMarkup(s.firmware) : "";
-
-      panel.battery = (s.battery !== null && s.battery !== undefined) ? Number(s.battery) : -1;
-      panel.charging = Boolean(s.charging);
-      panel.batterySource = Model.neutralizeMarkup(s.battery_source || "");
-      panel.batteryLeft = (s.battery_left !== null && s.battery_left !== undefined) ? Number(s.battery_left) : -1;
-      panel.batteryRight = (s.battery_right !== null && s.battery_right !== undefined) ? Number(s.battery_right) : -1;
-      panel.batteryCase = (s.battery_case !== null && s.battery_case !== undefined) ? Number(s.battery_case) : -1;
-
-      panel.codec = s.codec ? Model.neutralizeMarkup(s.codec) : "";
-      panel.profile = s.profile ? Model.neutralizeMarkup(s.profile) : "";
-      panel.usbMaxPower = s.usb_max_power ? Model.neutralizeMarkup(s.usb_max_power) : "";
-      panel.usbSerial = s.usb_serial ? Model.neutralizeMarkup(s.usb_serial) : "";
-      panel.usbSinkName = s.usb_sink_name ? Model.neutralizeMarkup(s.usb_sink_name) : "";
-      panel.usbVolume = (s.usb_volume !== null && s.usb_volume !== undefined) ? Number(s.usb_volume) : -1;
-      panel.usbMuted = Boolean(s.usb_muted);
-      panel.usbDefaultAudio = Boolean(s.usb_default_audio);
-
-      if (s.anc) panel.anc = String(s.anc);
-      if (s.anc_available !== undefined) panel.ancAvailable = Boolean(s.anc_available);
-      if (s.anc_level) panel.ancLevel = String(s.anc_level);
-      if (s.trans_level) panel.transLevel = String(s.trans_level);
-      if (s.adaptive_anc !== undefined) panel.adaptiveAnc = Boolean(s.adaptive_anc);
-
-      if (s.eq) panel.eq = String(s.eq);
-      if (s.eq_available !== undefined) panel.eqAvailable = Boolean(s.eq_available);
-      if (Array.isArray(s.eq_bands) && s.eq_bands.length === 10) {
-        panel.eqBands = s.eq_bands.map(function(v) { return Math.round(Number(v) || 0); });
-      }
-      if (Array.isArray(s.eq_frequencies) && s.eq_frequencies.length === 10) {
-        panel.eqFrequencies = s.eq_frequencies;
-      }
-
-      if (s.multipoint !== undefined) panel.multipoint = Boolean(s.multipoint);
-      if (s.game_mode !== undefined) panel.gameMode = Boolean(s.game_mode);
-      if (s.auto_answer !== undefined) panel.autoAnswer = Boolean(s.auto_answer);
-      if (s.finding !== undefined) panel.finding = Boolean(s.finding);
-      if (s.gestures && typeof s.gestures === "object") {
-        panel.gestures = s.gestures;
-      }
-      if (s.anc_cycle) panel.ancCycle = String(s.anc_cycle);
-      panel.errorText = s.error ? Model.neutralizeMarkup(s.error) : "";
+      applyParsedState(JSON.parse(lastLine));
     } catch (e) {
       // Ignore malformed output
     }
+  }
+
+  function handleSocketLine(line) {
+    var trimmed = (line || "").trim();
+    if (!trimmed) return;
+    try {
+      var s = JSON.parse(trimmed);
+      if (s.gen !== undefined) {
+        if (Number(s.gen) < panel.writeGen) return;
+      } else if ((Date.now() - panel.lastWriteMs) < 950) {
+        return;
+      }
+      applyParsedState(s);
+    } catch (e) {
+      // Ignore malformed line
+    }
+  }
+
+  function _sameReqTarget(a, b) {
+    if (!a || !b || !a.cmd || !b.cmd) return false;
+    if (a.cmd !== b.cmd) return false;
+    if (a.cmd === "gesture") return a.slot === b.slot;
+    return true;
   }
 
   function _sameCmdTarget(a, b) {
@@ -159,58 +315,67 @@ Panel {
     return true;
   }
 
-  function _launchNextCmd() {
-    if (cmdProc.running || panel.cmdQueue.length === 0) return;
-    var q = panel.cmdQueue.slice();
+  function _launchNextFallbackCmd() {
+    if (ctlFallbackProc.running || panel.ctlQueue.length === 0) return;
+    var q = panel.ctlQueue.slice();
     var next = q.shift();
-    panel.cmdQueue = q;
-    if (next[0] !== "poll" && next[0] !== "scan") {
-      panel.lastWriteMs = Date.now();
-    }
-    cmdProc.startedGen = panel.writeGen;
-    cmdProc.command = [panel.ctlBin].concat(next);
-    cmdProc.running = true;
+    panel.ctlQueue = q;
+    ctlFallbackProc.startedGen = panel.writeGen;
+    ctlFallbackProc.command = [panel.ctlBin].concat(next);
+    ctlFallbackProc.running = true;
   }
 
-  function pollState() {
-    if (stateProc.running || cmdProc.running || panel.cmdQueue.length > 0) {
-      return;
-    }
-    if ((Date.now() - panel.lastWriteMs) < 950) {
-      return;
-    }
-    stateProc.startedGen = panel.writeGen;
-    stateProc.command = [panel.ctlBin, "state"];
-    stateProc.running = true;
+  function ensureDaemonConnection() {
+    if (panel.sockPath === "" || daemonSock.connected || bootstrapProc.running) return;
+    bootstrapProc.startedGen = panel.writeGen;
+    bootstrapProc.running = true;
   }
 
-  function runCtl(args) {
-    if (!args || args.length === 0) return;
-    if (args.length === 1 && args[0] === "state") {
-      pollState();
-      return;
-    }
-    var isWrite = (args[0] !== "poll" && args[0] !== "scan");
-    if (isWrite) {
+  function sendCtl(reqObj, cliArgs, isWrite) {
+    if (!reqObj || !reqObj.cmd) return;
+    var writeFlag = (isWrite === undefined) ? true : Boolean(isWrite);
+    if (writeFlag) {
       panel.writeGen = panel.writeGen + 1;
       panel.lastWriteMs = Date.now();
     }
-    var q = panel.cmdQueue.slice();
-    if (q.length > 0 && _sameCmdTarget(q[q.length - 1], args)) {
-      q[q.length - 1] = args;
-    } else {
-      if (q.length >= 16) q.shift();
-      q.push(args);
+    var payload = Object.assign({}, reqObj);
+    if (writeFlag) payload.gen = panel.writeGen;
+
+    if (panel.sockPath !== "") {
+      if (daemonSock.connected) {
+        daemonSock.write(JSON.stringify(payload) + "\n");
+        daemonSock.flush();
+        return;
+      }
+      var q = panel.pendingCmds.slice();
+      if (q.length > 0 && _sameReqTarget(q[q.length - 1], payload)) {
+        q[q.length - 1] = payload;
+      } else {
+        if (q.length >= 16) q.shift();
+        q.push(payload);
+      }
+      panel.pendingCmds = q;
+      ensureDaemonConnection();
+      return;
     }
-    panel.cmdQueue = q;
-    _launchNextCmd();
+
+    var args = cliArgs || [reqObj.cmd];
+    var cq = panel.ctlQueue.slice();
+    if (cq.length > 0 && _sameCmdTarget(cq[cq.length - 1], args)) {
+      cq[cq.length - 1] = args;
+    } else {
+      if (cq.length >= 16) cq.shift();
+      cq.push(args);
+    }
+    panel.ctlQueue = cq;
+    _launchNextFallbackCmd();
   }
 
   function refresh(forcePoll) {
     if (forcePoll) {
-      runCtl(["poll"]);
+      sendCtl({ cmd: "poll" }, ["poll"], false);
     } else {
-      pollState();
+      sendCtl({ cmd: "state", fresh: panel.opened }, ["state"], false);
     }
   }
 
@@ -222,7 +387,7 @@ Panel {
       return;
     }
     panel.anc = mode;
-    runCtl(["anc", mode]);
+    sendCtl({ cmd: "anc", mode: mode }, ["anc", mode]);
   }
 
   function cycleAncMode() {
@@ -236,14 +401,14 @@ Panel {
     panel.anc = "anc";
     panel.ancLevel = level;
     panel.adaptiveAnc = false;
-    runCtl(["anc-level", level]);
+    sendCtl({ cmd: "anc-level", level: level }, ["anc-level", level]);
   }
 
   function setTransLevel(level) {
     if (!panel.ancAvailable || !panel.rcspConnected) return;
     panel.anc = "transparency";
     panel.transLevel = level;
-    runCtl(["trans-level", level]);
+    sendCtl({ cmd: "trans-level", level: level }, ["trans-level", level]);
   }
 
   function setAdaptiveAnc(enabled) {
@@ -255,13 +420,13 @@ Panel {
     if (!enabled && panel.ancLevel === "adaptive") {
       panel.ancLevel = "balanced";
     }
-    runCtl(["adaptive-anc", enabled ? "on" : "off"]);
+    sendCtl({ cmd: "adaptive-anc", enabled: enabled }, ["adaptive-anc", enabled ? "on" : "off"]);
   }
 
   function setEqPreset(preset) {
     if (!panel.rcspConnected) return;
     panel.eq = preset;
-    runCtl(["eq", preset]);
+    sendCtl({ cmd: "eq", preset: preset }, ["eq", preset]);
   }
 
   function setEqBand(index, gainDb) {
@@ -271,32 +436,32 @@ Panel {
     nextBands[index] = Math.max(-6, Math.min(6, Math.round(gainDb)));
     panel.eqBands = nextBands;
     panel.eq = "custom";
-    runCtl(["eq-bands", nextBands.join(",")]);
+    sendCtl({ cmd: "eq-bands", bands: nextBands }, ["eq-bands", nextBands.join(",")]);
   }
 
   function resetEqBands() {
     if (!panel.rcspConnected) return;
     panel.eqBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    runCtl(["eq-reset"]);
+    sendCtl({ cmd: "eq-reset" }, ["eq-reset"]);
   }
 
   function setUsbVolume(pct) {
     if (!panel.usbConnected || panel.usbSinkName === "") return;
     var clamped = Math.max(0, Math.min(100, Math.round(pct)));
     panel.usbVolume = clamped;
-    runCtl(["usb-volume", String(clamped)]);
+    sendCtl({ cmd: "usb-volume", volume: clamped }, ["usb-volume", String(clamped)]);
   }
 
   function toggleUsbMute() {
     if (!panel.usbConnected || panel.usbSinkName === "") return;
     panel.usbMuted = !panel.usbMuted;
-    runCtl(["usb-mute", panel.usbMuted ? "on" : "off"]);
+    sendCtl({ cmd: "usb-mute", muted: panel.usbMuted }, ["usb-mute", panel.usbMuted ? "on" : "off"]);
   }
 
   function setUsbDefaultOutput() {
     if (!panel.usbConnected || panel.usbSinkName === "") return;
     panel.usbDefaultAudio = true;
-    runCtl(["usb-set-default"]);
+    sendCtl({ cmd: "usb-set-default" }, ["usb-set-default"]);
   }
 
   function toggleConnection() {
@@ -305,7 +470,8 @@ Panel {
       return;
     }
     panel.connecting = true;
-    runCtl([panel.bluetoothConnected ? "disconnect" : "connect"]);
+    var cmd = panel.bluetoothConnected ? "disconnect" : "connect";
+    sendCtl({ cmd: cmd }, [cmd]);
   }
 
   function cycleGestureAction(slot) {
@@ -324,57 +490,86 @@ Panel {
     var updated = Object.assign({}, panel.gestures);
     updated[slot] = nextVal;
     panel.gestures = updated;
-    runCtl(["gesture", slot, nextVal]);
+    sendCtl({ cmd: "gesture", slot: slot, action: nextVal }, ["gesture", slot, nextVal]);
   }
 
-  function gestureActionLabel(slot) {
-    var opts = Model.gestureActionOptions(panel.tr);
-    var fallback = slot === "long" ? "anc_cycle" : "play_pause";
-    var cur = (panel.gestures && panel.gestures[slot]) ? String(panel.gestures[slot]) : fallback;
-    for (var i = 0; i < opts.length; i++) {
-      if (opts[i].value === cur) return opts[i].label;
+  onOpenedChanged: {
+    if (panel.opened) {
+      panel.refresh(false);
     }
-    return cur;
   }
 
-  Process {
-    id: stateProc
-    property int startedGen: 0
-    command: [panel.ctlBin, "state"]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        if (stateProc.startedGen === panel.writeGen && !cmdProc.running && panel.cmdQueue.length === 0) {
-          panel.applyState(text);
+  Socket {
+    id: daemonSock
+    path: panel.sockPath
+    connected: panel.sockPath !== ""
+
+    parser: SplitParser {
+      onRead: function(line) {
+        panel.handleSocketLine(line);
+      }
+    }
+
+    onConnectionStateChanged: {
+      if (daemonSock.connected) {
+        daemonSock.write(JSON.stringify({ cmd: "subscribe", gen: panel.writeGen }) + "\n");
+        if (panel.pendingCmds.length > 0) {
+          var q = panel.pendingCmds.slice();
+          panel.pendingCmds = [];
+          for (var i = 0; i < q.length; i++) {
+            daemonSock.write(JSON.stringify(q[i]) + "\n");
+          }
         }
+        daemonSock.flush();
       }
     }
   }
 
   Process {
-    id: cmdProc
+    id: bootstrapProc
     property int startedGen: 0
     command: [panel.ctlBin, "state"]
     stdout: StdioCollector {
       onStreamFinished: {
-        if (cmdProc.startedGen === panel.writeGen && panel.cmdQueue.length === 0) {
+        if (bootstrapProc.startedGen === panel.writeGen && panel.pendingCmds.length === 0) {
           panel.applyState(text);
         }
       }
     }
     onExited: {
-      Qt.callLater(panel._launchNextCmd);
+      if (panel.sockPath !== "" && !daemonSock.connected) {
+        daemonSock.connected = false;
+        daemonSock.connected = true;
+      }
+    }
+  }
+
+  Process {
+    id: ctlFallbackProc
+    property int startedGen: 0
+    command: [panel.ctlBin, "state"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        if (ctlFallbackProc.startedGen === panel.writeGen && panel.ctlQueue.length === 0) {
+          panel.applyState(text);
+        }
+      }
+    }
+    onExited: {
+      Qt.callLater(panel._launchNextFallbackCmd);
     }
   }
 
   Timer {
-    interval: panel.opened ? 750 : 2000
-    running: true
+    id: reconnectTimer
+    interval: 2000
+    running: panel.sockPath !== "" && !daemonSock.connected && !bootstrapProc.running
     repeat: true
     triggeredOnStart: true
-    onTriggered: panel.pollState()
+    onTriggered: panel.ensureDaemonConnection()
   }
 
-  IpcHandler {
+  ShellIpc {
     target: "0xakadev.redmi-neo.anc"
     function set(mode: string): void {
       if (mode === "cycle") panel.cycleAncMode();
@@ -413,12 +608,11 @@ Panel {
     }
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton || buttonCode === Qt.MiddleButton) {
-        if (panel.wiredOnly) panel.refresh(true);
+        if (panel.wiredOnly || (panel.bluetoothConnected && !panel.rcspConnected)) panel.refresh(true);
         else if (panel.bluetoothConnected && panel.ancAvailable) panel.cycleAncMode();
         else panel.toggleConnection();
       } else {
         panel.toggle();
-        if (panel.opened) panel.refresh(false);
       }
     }
   }
@@ -722,7 +916,7 @@ Panel {
             horizontalAlignment: Text.AlignRight
             text: Model.neutralizeMarkup(
               panel.usbMuted
-                ? "MUTE"
+                ? panel.tr("cable.muted")
                 : Math.round(usbVolSlider.dragging ? usbVolSlider.liveValue : Math.max(0, panel.usbVolume)) + "%"
             )
             color: panel.usbMuted ? panel.urgColor : panel.fgColor
@@ -896,37 +1090,17 @@ Panel {
     PanelSeparator { foreground: panel.fgColor }
 
     // ── Noise Control (ANC / Transparency / Off) ──
-    Item {
-      width: parent.width
-      height: Math.max(ancSectionHdr.implicitHeight, ancLockedText.implicitHeight)
-
-      PanelSectionHeader {
-        id: ancSectionHdr
-        anchors.left: parent.left
-        anchors.verticalCenter: parent.verticalCenter
-        text: Model.neutralizeMarkup(panel.tr("section.anc"))
-        foreground: panel.fgColor
-        fontFamily: panel.fontFam
-      }
-
-      Text {
-        id: ancLockedText
-        textFormat: Text.PlainText
-        visible: panel.wiredOnly || !panel.ancAvailable
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: Model.neutralizeMarkup(panel.tr("anc.usb_unavailable"))
-        color: panel.dimColor
-        font.family: panel.fontFam
-        font.pixelSize: Style.font.caption
-      }
+    SectionHeaderRow {
+      title: panel.tr("section.anc")
+      hint: panel.tr("anc.usb_unavailable")
+      showHint: panel.wiredOnly || !panel.ancAvailable
     }
 
     ButtonGroup {
       width: parent.width
       enabled: panel.ancAvailable && panel.rcspConnected
       opacity: (panel.ancAvailable && panel.rcspConnected) ? 1.0 : 0.45
-      options: Model.ancOptions(panel.tr)
+      options: panel.ancOpts
       value: panel.anc
       foreground: panel.fgColor
       accent: panel.accColor
@@ -950,7 +1124,7 @@ Panel {
 
       ButtonGroup {
         width: parent.width
-        options: Model.ancLevelOptions(panel.tr)
+        options: panel.ancLevelOpts
         value: panel.ancLevel
         foreground: panel.fgColor
         accent: panel.accColor
@@ -985,7 +1159,7 @@ Panel {
 
       ButtonGroup {
         width: parent.width
-        options: Model.transLevelOptions(panel.tr)
+        options: panel.transLevelOpts
         value: panel.transLevel
         foreground: panel.fgColor
         accent: panel.accColor
@@ -997,104 +1171,18 @@ Panel {
     PanelSeparator { foreground: panel.fgColor }
 
     // ── Equalizer Presets & 10-Band Custom EQ ──
-    Item {
-      width: parent.width
-      height: Math.max(eqSectionHdr.implicitHeight, eqBtOnlyText.implicitHeight)
-
-      PanelSectionHeader {
-        id: eqSectionHdr
-        anchors.left: parent.left
-        anchors.verticalCenter: parent.verticalCenter
-        text: Model.neutralizeMarkup(panel.tr("section.eq"))
-        foreground: panel.fgColor
-        fontFamily: panel.fontFam
-      }
-
-      Text {
-        id: eqBtOnlyText
-        textFormat: Text.PlainText
-        visible: panel.wiredOnly || !panel.eqAvailable || !panel.rcspConnected
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: Model.neutralizeMarkup(
-          (panel.wiredOnly || !panel.eqAvailable) ? panel.tr("eq.usb_unavailable") : panel.tr("section.bt_only")
-        )
-        color: panel.dimColor
-        font.family: panel.fontFam
-        font.pixelSize: Style.font.caption
-      }
+    SectionHeaderRow {
+      title: panel.tr("section.eq")
+      hint: (panel.wiredOnly || !panel.eqAvailable) ? panel.tr("eq.usb_unavailable") : panel.tr("section.bt_only")
+      showHint: panel.wiredOnly || !panel.eqAvailable || !panel.rcspConnected
     }
 
-    Column {
-      width: parent.width
+    HorizontalChipScroller {
       enabled: panel.eqAvailable && panel.rcspConnected
       opacity: (panel.eqAvailable && panel.rcspConnected) ? 1.0 : 0.45
-      spacing: Style.space(5)
-
-      Flickable {
-        id: eqFlick
-        width: parent.width
-        height: eqBtnGroup.implicitHeight
-        contentWidth: Math.max(width, eqBtnGroup.implicitWidth)
-        contentHeight: height
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        flickableDirection: Flickable.HorizontalFlick
-        interactive: contentWidth > width
-
-        WheelHandler {
-          onWheel: function(event) {
-            if (eqFlick.contentWidth <= eqFlick.width) return;
-            var delta = event.angleDelta.x !== 0 ? event.angleDelta.x : event.angleDelta.y;
-            var maxScroll = Math.max(0, eqFlick.contentWidth - eqFlick.width);
-            eqFlick.contentX = Math.max(0, Math.min(maxScroll, eqFlick.contentX - delta * 0.5));
-            event.accepted = true;
-          }
-        }
-
-        ButtonGroup {
-          id: eqBtnGroup
-          spacing: Style.spacing.xs
-          options: Model.eqOptions(panel.tr)
-          value: panel.eq
-          foreground: panel.fgColor
-          accent: panel.accColor
-          fontFamily: panel.fontFam
-          onChanged: function(v) { panel.setEqPreset(v); }
-        }
-      }
-
-      // Interactive horizontal scrollbar for Equalizer presets
-      Rectangle {
-        id: eqScrollTrack
-        visible: eqFlick.contentWidth > eqFlick.width
-        width: parent.width
-        height: Style.space(5)
-        radius: height / 2
-        color: Qt.rgba(panel.fgColor.r, panel.fgColor.g, panel.fgColor.b, 0.14)
-
-        Rectangle {
-          id: eqScrollThumb
-          width: parent.width * Math.max(0.2, Math.min(1, eqFlick.width / Math.max(1, eqFlick.contentWidth)))
-          height: parent.height
-          radius: parent.radius
-          x: (parent.width - width) * (eqFlick.contentX / Math.max(1, eqFlick.contentWidth - eqFlick.width))
-          color: panel.accColor
-        }
-
-        MouseArea {
-          anchors.fill: parent
-          anchors.topMargin: -Style.space(4)
-          anchors.bottomMargin: -Style.space(4)
-          function seekTo(mouseX) {
-            var maxScroll = Math.max(0, eqFlick.contentWidth - eqFlick.width);
-            var ratio = Math.max(0, Math.min(1, (mouseX - eqScrollThumb.width / 2) / Math.max(1, eqScrollTrack.width - eqScrollThumb.width)));
-            eqFlick.contentX = ratio * maxScroll;
-          }
-          onPressed: function(mouse) { seekTo(mouse.x); }
-          onPositionChanged: function(mouse) { if (pressed) seekTo(mouse.x); }
-        }
-      }
+      options: panel.eqOpts
+      value: panel.eq
+      onChanged: function(v) { panel.setEqPreset(v); }
     }
 
     // 10-Band Custom Equalizer Sliders (shown when Custom EQ is selected)
@@ -1205,30 +1293,10 @@ Panel {
     PanelSeparator { foreground: panel.fgColor }
 
     // ── Device Features & Controls ──
-    Item {
-      width: parent.width
-      height: Math.max(featSectionHdr.implicitHeight, featBtOnlyText.implicitHeight)
-
-      PanelSectionHeader {
-        id: featSectionHdr
-        anchors.left: parent.left
-        anchors.verticalCenter: parent.verticalCenter
-        text: Model.neutralizeMarkup(panel.tr("section.features"))
-        foreground: panel.fgColor
-        fontFamily: panel.fontFam
-      }
-
-      Text {
-        id: featBtOnlyText
-        textFormat: Text.PlainText
-        visible: !panel.rcspConnected
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: Model.neutralizeMarkup(panel.tr("section.bt_only"))
-        color: panel.dimColor
-        font.family: panel.fontFam
-        font.pixelSize: Style.font.caption
-      }
+    SectionHeaderRow {
+      title: panel.tr("section.features")
+      hint: panel.tr("section.bt_only")
+      showHint: !panel.rcspConnected
     }
 
     Column {
@@ -1247,7 +1315,7 @@ Panel {
       onClicked: {
         if (!panel.rcspConnected) return;
         panel.multipoint = !panel.multipoint;
-        panel.runCtl(["multipoint", panel.multipoint ? "on" : "off"]);
+        panel.sendCtl({ cmd: "multipoint", enabled: panel.multipoint }, ["multipoint", panel.multipoint ? "on" : "off"]);
       }
     }
 
@@ -1261,7 +1329,7 @@ Panel {
       onClicked: {
         if (!panel.rcspConnected) return;
         panel.gameMode = !panel.gameMode;
-        panel.runCtl(["game-mode", panel.gameMode ? "on" : "off"]);
+        panel.sendCtl({ cmd: "game-mode", enabled: panel.gameMode }, ["game-mode", panel.gameMode ? "on" : "off"]);
       }
     }
 
@@ -1275,7 +1343,7 @@ Panel {
       onClicked: {
         if (!panel.rcspConnected) return;
         panel.autoAnswer = !panel.autoAnswer;
-        panel.runCtl(["auto-answer", panel.autoAnswer ? "on" : "off"]);
+        panel.sendCtl({ cmd: "auto-answer", enabled: panel.autoAnswer }, ["auto-answer", panel.autoAnswer ? "on" : "off"]);
       }
     }
 
@@ -1312,7 +1380,7 @@ Panel {
         onClicked: {
           if (!panel.rcspConnected) return;
           panel.finding = !panel.finding;
-          panel.runCtl(["find", panel.finding ? "on" : "off"]);
+          panel.sendCtl({ cmd: "find", enabled: panel.finding }, ["find", panel.finding ? "on" : "off"]);
         }
       }
     }
@@ -1324,7 +1392,7 @@ Panel {
     Button {
       width: parent.width
       leftAlign: true
-      iconText: panel.showGestures ? "󰅀" : "󰅂"
+      iconText: panel.showGestures ? "󰅀" : (Commons.I18n.rightToLeft ? "󰅁" : "󰅂")
       text: Model.neutralizeMarkup(panel.tr("section.gestures"))
       foreground: panel.fgColor
       accent: panel.accColor
@@ -1341,7 +1409,7 @@ Panel {
       spacing: Style.spacing.xs
 
       Repeater {
-        model: Model.gestureSlots(panel.tr)
+        model: panel.gestureSlotOpts
 
         Item {
           required property var modelData
@@ -1364,7 +1432,7 @@ Panel {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             bordered: true
-            text: Model.neutralizeMarkup(panel.gestureActionLabel(modelData.key))
+            text: Model.neutralizeMarkup(Model.gestureActionLabel(panel.tr, panel.gestures, modelData.key))
             foreground: panel.fgColor
             accent: panel.accColor
             fontFamily: panel.fontFam
@@ -1385,76 +1453,12 @@ Panel {
         font.pixelSize: Style.font.caption
       }
 
-      Column {
-        width: parent.width
-        spacing: Style.space(5)
-
-        Flickable {
-          id: ancCycleFlick
-          width: parent.width
-          height: ancCycleBtnGroup.implicitHeight
-          contentWidth: Math.max(width, ancCycleBtnGroup.implicitWidth)
-          contentHeight: height
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
-          flickableDirection: Flickable.HorizontalFlick
-          interactive: contentWidth > width
-
-          WheelHandler {
-            onWheel: function(event) {
-              if (ancCycleFlick.contentWidth <= ancCycleFlick.width) return;
-              var delta = event.angleDelta.x !== 0 ? event.angleDelta.x : event.angleDelta.y;
-              var maxScroll = Math.max(0, ancCycleFlick.contentWidth - ancCycleFlick.width);
-              ancCycleFlick.contentX = Math.max(0, Math.min(maxScroll, ancCycleFlick.contentX - delta * 0.5));
-              event.accepted = true;
-            }
-          }
-
-          ButtonGroup {
-            id: ancCycleBtnGroup
-            spacing: Style.spacing.xs
-            options: Model.ancCycleOptions(panel.tr)
-            value: panel.ancCycle
-            foreground: panel.fgColor
-            accent: panel.accColor
-            fontFamily: panel.fontFam
-            onChanged: function(v) {
-              panel.ancCycle = v;
-              panel.runCtl(["anc-cycle", v]);
-            }
-          }
-        }
-
-        // Interactive horizontal scrollbar for Long-press ANC cycle modes
-        Rectangle {
-          id: ancCycleScrollTrack
-          visible: ancCycleFlick.contentWidth > ancCycleFlick.width
-          width: parent.width
-          height: Style.space(5)
-          radius: height / 2
-          color: Qt.rgba(panel.fgColor.r, panel.fgColor.g, panel.fgColor.b, 0.14)
-
-          Rectangle {
-            id: ancCycleScrollThumb
-            width: parent.width * Math.max(0.2, Math.min(1, ancCycleFlick.width / Math.max(1, ancCycleFlick.contentWidth)))
-            height: parent.height
-            radius: parent.radius
-            x: (parent.width - width) * (ancCycleFlick.contentX / Math.max(1, ancCycleFlick.contentWidth - ancCycleFlick.width))
-            color: panel.accColor
-          }
-
-          MouseArea {
-            anchors.fill: parent
-            anchors.topMargin: -Style.space(4)
-            anchors.bottomMargin: -Style.space(4)
-            function seekTo(mouseX) {
-              var maxScroll = Math.max(0, ancCycleFlick.contentWidth - ancCycleFlick.width);
-              var ratio = Math.max(0, Math.min(1, (mouseX - ancCycleScrollThumb.width / 2) / Math.max(1, ancCycleScrollTrack.width - ancCycleScrollThumb.width)));
-              ancCycleFlick.contentX = ratio * maxScroll;
-            }
-            onPressed: function(mouse) { seekTo(mouse.x); }
-            onPositionChanged: function(mouse) { if (pressed) seekTo(mouse.x); }
-          }
+      HorizontalChipScroller {
+        options: panel.ancCycleOpts
+        value: panel.ancCycle
+        onChanged: function(v) {
+          panel.ancCycle = v;
+          panel.sendCtl({ cmd: "anc-cycle", mode: v }, ["anc-cycle", v]);
         }
       }
     }

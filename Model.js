@@ -53,11 +53,33 @@ function formatGainDb(val) {
   return n + " dB";
 }
 
+function arraysEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function gesturesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  var ka = Object.keys(a);
+  var kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (var i = 0; i < ka.length; i++) {
+    var k = ka[i];
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 function formatFreqLabel(hz) {
   var n = Number(hz) || 0;
   if (n >= 1000) {
-    var k = Math.round(n / 1000);
-    return k + "k";
+    if (n % 1000 === 0) return (n / 1000) + "k";
+    return (n / 1000).toFixed(1) + "k";
   }
   return String(n);
 }
@@ -149,6 +171,16 @@ function gestureActionOptions(tr, slot) {
     { value: "game_mode",       label: t("action.game_mode") },
     { value: "none",            label: t("action.none") }
   ];
+}
+
+function gestureActionLabel(tr, gestures, slot) {
+  var opts = gestureActionOptions(tr);
+  var fallback = slot === "long" ? "anc_cycle" : "play_pause";
+  var cur = (gestures && gestures[slot]) ? String(gestures[slot]) : fallback;
+  for (var i = 0; i < opts.length; i++) {
+    if (opts[i].value === cur) return opts[i].label;
+  }
+  return cur;
 }
 
 function ancCycleOptions(tr) {

@@ -6,9 +6,14 @@ from __future__ import annotations
 import ctypes
 import importlib.machinery
 import importlib.util
+import io
+import json
 from pathlib import Path
 import re
+import socket
 import sys
+import tempfile
+import threading
 import unittest
 
 sys.dont_write_bytecode = True
@@ -342,6 +347,23 @@ class TestUiSafetyAndQmlConventions(unittest.TestCase):
         self.assertNotIn(">", safe)
         self.assertNotIn("&", safe)
         self.assertNotIn("\x07", safe)
+
+    def test_shell_ipc_and_persistent_socket_in_qml(self) -> None:
+        panel_qml = (ROOT_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("ShellIpc {", panel_qml)
+        self.assertNotIn("IpcHandler {", panel_qml)
+        self.assertIn("Socket {", panel_qml)
+        self.assertIn("SplitParser {", panel_qml)
+
+    def test_i18n_catalogs_have_matching_keys(self) -> None:
+        en = json.loads((ROOT_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
+        ar = json.loads((ROOT_DIR / "i18n" / "ar.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(en.keys()), set(ar.keys()))
+        for k in en:
+            self.assertIsInstance(en[k], str)
+            self.assertIsInstance(ar[k], str)
+            self.assertTrue(len(en[k]) > 0, f"Empty en.json value for {k}")
+            self.assertTrue(len(ar[k]) > 0, f"Empty ar.json value for {k}")
 
 
 class _FakeCFunc:
@@ -898,6 +920,171 @@ class TestUsbCableMode(unittest.TestCase):
             self.assertEqual(snap_after["anc"], "anc")
             self.assertTrue(snap_after["eq_available"])
             self.assertEqual(snap_after["eq"], "voice")
+
+
+class TestIpcSubscribeAndBroadcast(unittest.TestCase):
+    def test_subscribe_bidirectional_commands_and_deduped_broadcasts(self) -> None:
+        from unittest import mock
+
+        bt_dev = {
+            "path": "/org/bluez/hci0/dev_A0_90_B5_F8_E2_A7",
+            "mac": "A0:90:B5:F8:E2:A7",
+            "name": "REDMI Headphones Neo",
+            "alias": "REDMI Headphones Neo",
+            "connected": True,
+            "paired": True,
+            "uuids": [protocol.UUID_MIUI_SPP],
+            "bluez_battery": None,
+            "beacon_battery": None,
+            "beacon_charging": False,
+            "vid": "2717",
+            "pid": "50f0",
+            "is_redmi_neo": True,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            redmid, "load_config", return_value={}
+        ), mock.patch.object(redmid, "save_config", return_value=None), mock.patch.object(
+            redmid, "query_usb_redmi_neo", return_value=None
+        ), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[bt_dev]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            daemon._rfcomm_sock = mock.Mock()
+            daemon._rfcomm_authenticated = True
+            daemon.state["bluetooth_connected"] = True
+            daemon.state["connected"] = True
+            daemon.state["rcsp_connected"] = True
+
+            sock_path = Path(tmp) / "test-redmi.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(2)
+
+            def _accept_once() -> None:
+                conn, _ = srv.accept()
+                redmid._handle_client(conn, daemon)
+
+            t = threading.Thread(target=_accept_once, daemon=True)
+            t.start()
+
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(3.0)
+            client.connect(str(sock_path))
+            reader = client.makefile("r", encoding="utf-8")
+            try:
+                # 1. Subscribe and verify initial snapshot echoes gen=1
+                client.sendall(b'{"cmd":"subscribe","gen":1}\n')
+                init_line = json.loads(reader.readline())
+                self.assertEqual(init_line["gen"], 1)
+                self.assertTrue(init_line["connected"])
+                self.assertFalse(init_line["multipoint"])
+
+                # 2. Send mutating command over same persistent socket and verify gen=2 reply
+                client.sendall(b'{"cmd":"multipoint","enabled":true,"gen":2}\n')
+                reply_line = json.loads(reader.readline())
+                self.assertEqual(reply_line["gen"], 2)
+                self.assertTrue(reply_line["multipoint"])
+
+                # 3. Real-time push update from RCSP parser reaches subscriber immediately
+                daemon._apply_parsed_updates({"battery": 88}, from_rcsp=True)
+                push_line = json.loads(reader.readline())
+                self.assertEqual(push_line["battery"], 88)
+                self.assertNotIn("gen", push_line)
+
+                # 4. Duplicate identical state broadcast is suppressed
+                daemon._notify_subscribers()
+                client.settimeout(0.15)
+                with self.assertRaises((TimeoutError, socket.timeout)):
+                    reader.readline()
+            finally:
+                daemon._stop_event.set()
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+                client.close()
+                srv.close()
+                t.join(timeout=2.0)
+
+
+class TestLocaleAndQueryCompleteness(unittest.TestCase):
+    def test_run_cmd_forces_c_locale(self) -> None:
+        from unittest import mock
+
+        fake_proc = mock.Mock(returncode=0, stdout="")
+        with mock.patch.object(redmid.subprocess, "run", return_value=fake_proc) as mock_run:
+            redmid._run_cmd(["pactl", "list", "cards"], timeout=1.5)
+        mock_run.assert_called_once()
+        env = mock_run.call_args.kwargs["env"]
+        self.assertEqual(env["LC_ALL"], "C")
+        self.assertEqual(env["LANG"], "C")
+
+    def test_auto_answer_is_queried_in_initial_and_full_live_sync(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(redmid, "load_config", return_value={}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            daemon._rfcomm_authenticated = True
+            sent_frames: list[bytes] = []
+            daemon._send_raw = lambda data: sent_frames.append(data) or True  # type: ignore[method-assign]
+
+            daemon._query_initial_device_state()
+            init_cfg_ids = [
+                p.payload
+                for f in sent_frames
+                if (p := protocol.parse_frame(f)) is not None and p.opcode == protocol.OP_GET_CONFIG
+            ]
+            self.assertIn(b"\x00\x03", init_cfg_ids)
+
+            sent_frames.clear()
+            daemon._query_live_status(full=True)
+            live_cfg_ids = [
+                p.payload
+                for f in sent_frames
+                if (p := protocol.parse_frame(f)) is not None and p.opcode == protocol.OP_GET_CONFIG
+            ]
+            self.assertIn(b"\x00\x03", live_cfg_ids)
+
+
+class TestRedmictlCliValidation(unittest.TestCase):
+    def test_cli_help_and_validation(self) -> None:
+        from contextlib import redirect_stdout
+
+        loader = importlib.machinery.SourceFileLoader("redmictl", str(BIN_DIR / "redmictl"))
+        spec = importlib.util.spec_from_loader("redmictl", loader)
+        assert spec is not None
+        redmictl = importlib.util.module_from_spec(spec)
+        loader.exec_module(redmictl)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = redmictl.main(["--help"])
+        self.assertEqual(rc, 0)
+        self.assertIn("redmictl watch", buf.getvalue())
+
+        self.assertEqual(redmictl.build_command_from_argv(["anc", "cycle"]), {"cmd": "anc", "mode": "cycle"})
+        self.assertEqual(redmictl.build_command_from_argv(["usb-volume", "42"]), {"cmd": "usb-volume", "volume": 42})
+        self.assertEqual(
+            redmictl.build_command_from_argv(["eq-bands", "1,-2,3"]),
+            {"cmd": "eq-bands", "bands": [1, -2, 3, 0, 0, 0, 0, 0, 0, 0]},
+        )
+
+        err_buf = io.StringIO()
+        with redirect_stdout(err_buf):
+            rc_bad_num = redmictl.main(["usb-volume", "nope"])
+        self.assertEqual(rc_bad_num, 2)
+        self.assertIn("error", json.loads(err_buf.getvalue()))
+
+        unk_buf = io.StringIO()
+        with redirect_stdout(unk_buf):
+            rc_unk = redmictl.main(["bogus"])
+        self.assertEqual(rc_unk, 2)
+        self.assertIn("Unknown command", json.loads(unk_buf.getvalue())["error"])
 
 
 if __name__ == "__main__":

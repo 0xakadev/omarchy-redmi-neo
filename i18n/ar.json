@@ -27,6 +27,7 @@
   "cable.default_active": "المخرج النشط",
   "cable.set_default": "تعيين كمخرج",
   "cable.volume": "الصوت",
+  "cable.muted": "كتم",
   "section.anc": "إلغاء الضوضاء",
   "anc.usb_unavailable": "مغلق عبر USB-C",
   "eq.usb_unavailable": "متوازن عبر USB-C",

@@ -22,6 +22,7 @@ if __name__ == "__main__" and not hasattr(socket, "AF_BLUETOOTH") and os.path.ex
 
 import concurrent.futures
 import ctypes
+import fcntl
 import json
 import re
 import signal
@@ -32,7 +33,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -431,22 +432,20 @@ def query_bluez_devices() -> list[dict[str, Any]]:
     return devices
 
 
-def query_audio_codec(mac: str) -> dict[str, str | None]:
+def query_audio_codec(mac: str, cards_stdout: str | None = None) -> dict[str, str | None]:
     """Queries PipeWire / PulseAudio (`pactl`) for the active Bluetooth audio codec and profile."""
     if not mac:
         return {"codec": None, "profile": None}
     mac_underscored = mac.upper().replace(":", "_")
     try:
-        proc = subprocess.run(
-            ["pactl", "list", "cards"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout:
+        if cards_stdout is None:
+            proc = _run_cmd(["pactl", "list", "cards"], timeout=1.5)
+            if proc is None or proc.returncode != 0 or not proc.stdout:
+                return {"codec": None, "profile": None}
+            cards_stdout = proc.stdout
+        if not cards_stdout:
             return {"codec": None, "profile": None}
-        blocks = proc.stdout.split("Card #")
+        blocks = cards_stdout.split("Card #")
         for blk in blocks:
             if mac_underscored not in blk.upper():
                 continue
@@ -480,6 +479,25 @@ def query_audio_codec(mac: str) -> dict[str, str | None]:
     return {"codec": None, "profile": None}
 
 
+def _run_cmd(args: list[str], timeout: float = 1.5) -> subprocess.CompletedProcess[str] | None:
+    """Runs a subprocess in the C locale so `pactl`/`bluetoothctl` output is locale-independent."""
+    try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        return subprocess.run(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:
+        return None
+
+
 def _read_sysfs_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="ignore").strip()
@@ -501,14 +519,17 @@ def query_usb_redmi_neo(sysfs_usb_root: Path = Path("/sys/bus/usb/devices")) -> 
     target_vid = f"{protocol.VENDOR_ID:04x}"
     target_pid = f"{protocol.PRODUCT_ID:04x}"
     try:
-        if not sysfs_usb_root.exists():
-            return None
-        for entry in sorted(sysfs_usb_root.iterdir(), key=lambda p: p.name):
-            if ":" in entry.name or not entry.is_dir():
+        with os.scandir(sysfs_usb_root) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for dirent in entries:
+            if ":" in dirent.name or not dirent.is_dir():
                 continue
+            entry = Path(dirent.path)
             vid = (_read_sysfs_text(entry / "idVendor") or "").lower()
+            if vid != target_vid:
+                continue
             pid = (_read_sysfs_text(entry / "idProduct") or "").lower()
-            if vid != target_vid or pid != target_pid:
+            if pid != target_pid:
                 continue
             authorized = _read_sysfs_text(entry / "authorized")
             if authorized == "0":
@@ -674,6 +695,7 @@ def _parse_pactl_usb_audio(
 def query_usb_audio_info(
     asound_root: Path = Path("/proc/asound"),
     use_pactl: bool = True,
+    cards_stdout: str | None = None,
 ) -> dict[str, Any]:
     """Queries ALSA `/proc/asound` and PipeWire (`pactl`) for wired USB-C audio format, profile, and sink state."""
     target_usbid = f"{protocol.VENDOR_ID:04x}:{protocol.PRODUCT_ID:04x}"
@@ -698,35 +720,16 @@ def query_usb_audio_info(
 
     pw_info: dict[str, Any] = {}
     if use_pactl:
-        try:
-            sinks_proc = subprocess.run(
-                ["pactl", "list", "sinks"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            cards_proc = subprocess.run(
-                ["pactl", "list", "cards"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            def_proc = subprocess.run(
-                ["pactl", "get-default-sink"],
-                capture_output=True,
-                text=True,
-                timeout=1.0,
-                check=False,
-            )
-            pw_info = _parse_pactl_usb_audio(
-                sinks_proc.stdout if sinks_proc.returncode == 0 else "",
-                cards_proc.stdout if cards_proc.returncode == 0 else "",
-                def_proc.stdout if def_proc.returncode == 0 else "",
-            )
-        except Exception:
-            pass
+        sinks_proc = _run_cmd(["pactl", "list", "sinks"], timeout=1.5)
+        if cards_stdout is None:
+            cards_proc = _run_cmd(["pactl", "list", "cards"], timeout=1.5)
+            cards_stdout = cards_proc.stdout if (cards_proc and cards_proc.returncode == 0) else ""
+        def_proc = _run_cmd(["pactl", "get-default-sink"], timeout=1.0)
+        pw_info = _parse_pactl_usb_audio(
+            sinks_proc.stdout if (sinks_proc and sinks_proc.returncode == 0) else "",
+            cards_stdout or "",
+            def_proc.stdout if (def_proc and def_proc.returncode == 0) else "",
+        )
 
     pw_codec = pw_info.get("codec")
     pw_profile = pw_info.get("profile")
@@ -779,33 +782,17 @@ def bluez_connect_device(mac: str, connect: bool) -> tuple[bool, str | None]:
         except Exception as exc:
             err_msg = str(exc)
             # Fall through to bluetoothctl if D-Bus call timed out or raised
-            try:
-                proc = subprocess.run(
-                    ["bluetoothctl", action, mac],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                if proc.returncode == 0 or "successful" in (proc.stdout or "").lower():
-                    return True, None
-            except Exception:
-                pass
+            proc = _run_cmd(["bluetoothctl", action, mac], timeout=10.0)
+            if proc is not None and (proc.returncode == 0 or "successful" in (proc.stdout or "").lower()):
+                return True, None
             return False, err_msg
 
-    try:
-        proc = subprocess.run(
-            ["bluetoothctl", action, mac],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return True, None
-        return False, (proc.stderr or proc.stdout or f"bluetoothctl {action} failed").strip()
-    except Exception as exc:
-        return False, str(exc)
+    proc = _run_cmd(["bluetoothctl", action, mac], timeout=10.0)
+    if proc is None:
+        return False, f"bluetoothctl {action} failed"
+    if proc.returncode == 0:
+        return True, None
+    return False, (proc.stderr or proc.stdout or f"bluetoothctl {action} failed").strip()
 
 
 # ── REDMI Headphones Neo Daemon State & RFCOMM Controller ──
@@ -818,10 +805,29 @@ DEFAULT_GESTURES = {
 }
 
 
+_ACTIVE_SUB = threading.local()
+
+
+class _ClientSubscriber:
+    """Thread-safe NDJSON writer for a persistent IPC subscriber socket."""
+
+    def __init__(self, conn: socket.socket) -> None:
+        self.conn = conn
+        self._send_lock = threading.Lock()
+
+    def send_bytes(self, data: bytes) -> bool:
+        with self._send_lock:
+            try:
+                self.conn.sendall(data)
+                return True
+            except OSError:
+                return False
+
+
 class RedmiNeoDaemon:
     DSP_SETTLE_SEC = 0.9
     POLL_QUIET_AFTER_WRITE_SEC = 2.2
-    # Keep idle RCSP RFCOMM polling gentle (headset pushes 0xF4/0x0E changes)
+    # Keep idle RCSP RCSP/RFCOMM polling gentle (headset pushes 0xF4/0x0E changes)
     # so 10-packet RFCOMM bursts do not contend with A2DP ACL audio frames.
     LIVE_POLL_INTERVAL_SEC = 12.0
     LIVE_POLL_GAP_SEC = 0.06
@@ -830,6 +836,9 @@ class RedmiNeoDaemon:
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._sub_lock = threading.Lock()
+        self._subscribers: set[_ClientSubscriber] = set()
+        self._last_broadcast_line = b""
         self._cfg = load_config()
         self._seq = 0
         self._rfcomm_sock: socket.socket | None = None
@@ -841,6 +850,8 @@ class RedmiNeoDaemon:
         self._last_rfcomm_attempt = 0.0
         self._last_bluez_refresh = 0.0
         self._last_bluez_devices: list[dict[str, Any]] = []
+        self._last_usb_check = 0.0
+        self._last_usb_dev: dict[str, Any] | None = None
         self._last_codec_check = 0.0
         self._last_usb_audio_check = 0.0
         # Monotonic time of the latest user write *intent* (set before the optimistic state
@@ -982,16 +993,74 @@ class RedmiNeoDaemon:
             snap["devices"] = [dict(d) for d in (self.state.get("devices") or [])]
             return snap
 
+    def has_subscribers(self) -> bool:
+        with self._sub_lock:
+            return bool(self._subscribers)
+
+    def add_subscriber(self, sub: _ClientSubscriber) -> None:
+        with self._sub_lock:
+            self._subscribers.add(sub)
+
+    def remove_subscriber(self, sub: _ClientSubscriber) -> None:
+        with self._sub_lock:
+            self._subscribers.discard(sub)
+            if not self._subscribers:
+                self._last_broadcast_line = b""
+
+    def _notify_subscribers(self, force: bool = False) -> None:
+        with self._sub_lock:
+            if not self._subscribers:
+                self._last_broadcast_line = b""
+                return
+        payload = (json.dumps(self._snapshot_state(), separators=(",", ":")) + "\n").encode("utf-8")
+        with self._sub_lock:
+            if not self._subscribers:
+                self._last_broadcast_line = b""
+                return
+            if not force and payload == self._last_broadcast_line:
+                return
+            self._last_broadcast_line = payload
+            subs = list(self._subscribers)
+        skip_sub = getattr(_ACTIVE_SUB, "sub", None)
+        dead: list[_ClientSubscriber] = []
+        for sub in subs:
+            if sub is skip_sub:
+                continue
+            if not sub.send_bytes(payload):
+                dead.append(sub)
+        if dead:
+            with self._sub_lock:
+                for sub in dead:
+                    self._subscribers.discard(sub)
+
     # ── BlueZ & USB System Refresh ──
 
     def refresh_bluez(self, force_codec: bool = False, min_interval: float = 0.0) -> None:
         with self._refresh_lock:
             now_check = time.monotonic()
-            usb_dev = query_usb_redmi_neo()
-            usb_connected = usb_dev is not None
             with self._lock:
                 was_usb_connected = bool(self.state.get("usb_connected"))
                 preferred_mac = (self.state.get("mac") or "").upper()
+                cached_usb_dev = self._last_usb_dev
+                last_usb_check = self._last_usb_check
+
+            use_cached_usb = (
+                not force_codec
+                and min_interval > 0.0
+                and (now_check - last_usb_check) < min_interval
+                and (
+                    cached_usb_dev is None
+                    or os.path.exists(str(cached_usb_dev.get("sysfs_path") or ""))
+                )
+            )
+            if use_cached_usb:
+                usb_dev = cached_usb_dev
+            else:
+                usb_dev = query_usb_redmi_neo()
+                with self._lock:
+                    self._last_usb_check = now_check
+                    self._last_usb_dev = usb_dev
+            usb_connected = usb_dev is not None
 
             usb_changed = usb_connected != was_usb_connected
             need_bluez = force_codec or usb_changed or min_interval <= 0.0 or (
@@ -1032,20 +1101,33 @@ class RedmiNeoDaemon:
 
             bt_connected = bool(chosen and chosen.get("connected"))
             audio_info: dict[str, str | None] | None = None
-            usb_audio_info: dict[str, str | None] | None = None
+            usb_audio_info: dict[str, Any] | None = None
             now = time.monotonic()
 
-            if bt_connected and chosen is not None:
-                if force_codec or (now - self._last_codec_check > 5.0):
-                    self._last_codec_check = now
-                    audio_info = query_audio_codec(chosen["mac"])
+            need_bt_codec = bt_connected and chosen is not None and (
+                force_codec or (now - self._last_codec_check > 5.0)
+            )
+            need_usb_pactl = usb_connected and (
+                force_codec or usb_changed or (now - self._last_usb_audio_check > 5.0)
+            )
+            shared_cards_stdout: str | None = None
+            if need_bt_codec and need_usb_pactl:
+                cards_proc = _run_cmd(["pactl", "list", "cards"], timeout=1.5)
+                shared_cards_stdout = cards_proc.stdout if (cards_proc and cards_proc.returncode == 0) else ""
+
+            if need_bt_codec and chosen is not None:
+                self._last_codec_check = now
+                audio_info = query_audio_codec(chosen["mac"], cards_stdout=shared_cards_stdout)
 
             if usb_connected:
-                run_pactl = force_codec or usb_changed or (now - self._last_usb_audio_check > 5.0)
-                if run_pactl:
+                if need_usb_pactl:
                     self._last_usb_audio_check = now
-                usb_audio_info = query_usb_audio_info(use_pactl=run_pactl)
+                usb_audio_info = query_usb_audio_info(
+                    use_pactl=need_usb_pactl,
+                    cards_stdout=shared_cards_stdout,
+                )
 
+            sock_to_close: socket.socket | None = None
             with self._lock:
                 if need_bluez:
                     ui_devices = [
@@ -1166,7 +1248,7 @@ class RedmiNeoDaemon:
                 if not bt_connected:
                     self.state["rcsp_connected"] = False
                     if was_bt_connected:
-                        self._close_rfcomm()
+                        sock_to_close = self._detach_rfcomm_locked()
                     if not usb_connected:
                         self.state["finding"] = False
 
@@ -1217,26 +1299,40 @@ class RedmiNeoDaemon:
                             daemon=True,
                         ).start()
 
+        self._close_socket_safely(sock_to_close)
         self._persist_state()
+        self._notify_subscribers()
 
     # ── RFCOMM RCSP Transport ──
 
+    @staticmethod
+    def _close_socket_safely(sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    def _detach_rfcomm_locked(self) -> socket.socket | None:
+        """Detaches and clears the active RFCOMM socket. Caller must hold `self._lock`."""
+        sock = self._rfcomm_sock
+        self._rfcomm_sock = None
+        self._rfcomm_authenticated = False
+        self._pending_reads.clear()
+        self.state["rcsp_connected"] = False
+        return sock
+
     def _close_rfcomm(self) -> None:
         with self._lock:
-            sock = self._rfcomm_sock
-            self._rfcomm_sock = None
-            self._rfcomm_authenticated = False
-            self._pending_reads.clear()
-            self.state["rcsp_connected"] = False
+            sock = self._detach_rfcomm_locked()
+        self._close_socket_safely(sock)
         if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                sock.close()
-            except Exception:
-                pass
+            self._notify_subscribers()
 
     def _resolve_rfcomm_candidates(self, mac: str) -> tuple[list[int], int | None]:
         """Resolves RFCOMM candidate channels exclusively for the Xiaomi RCSP/MMA control service."""
@@ -1360,6 +1456,7 @@ class RedmiNeoDaemon:
                 self.state["error"] = "Bluetooth RCSP session not ready yet — please retry"
             else:
                 self.state["error"] = "Connect headphones via Bluetooth to change hardware settings"
+        self._notify_subscribers()
         return False
 
     def _send_raw(self, data: bytes) -> bool:
@@ -1407,6 +1504,7 @@ class RedmiNeoDaemon:
                 (protocol.build_get_device_info_mask, protocol.DEV_INFO_BIT_BATTERY),
                 (protocol.build_get_config, protocol.CFG_EQ_PRESET),
                 (protocol.build_get_config, protocol.CFG_EQ_CURVE),
+                (protocol.build_get_config, protocol.CFG_AUTO_ANSWER),
                 (protocol.build_get_config, protocol.CFG_MULTIPOINT),
                 (protocol.build_get_config, protocol.CFG_GAME_MODE),
                 (protocol.build_get_config, protocol.CFG_GESTURES),
@@ -1428,6 +1526,7 @@ class RedmiNeoDaemon:
                 (protocol.build_get_config, protocol.CFG_TRANS_MODE),
                 (protocol.build_get_config, protocol.CFG_EQ_PRESET),
                 (protocol.build_get_config, protocol.CFG_EQ_CURVE),
+                (protocol.build_get_config, protocol.CFG_AUTO_ANSWER),
                 (protocol.build_get_config, protocol.CFG_MULTIPOINT),
                 (protocol.build_get_config, protocol.CFG_GAME_MODE),
                 (protocol.build_get_config, protocol.CFG_GESTURES),
@@ -1452,6 +1551,7 @@ class RedmiNeoDaemon:
             if from_rcsp and "battery" in updates and updates["battery"] is not None:
                 self.state["battery_source"] = "rcsp"
         self._persist_state()
+        self._notify_subscribers()
 
     def _begin_write(self) -> None:
         """Marks a user write intent *before* the optimistic state update is applied."""
@@ -1463,6 +1563,10 @@ class RedmiNeoDaemon:
             seq = self._next_seq()
             self._last_write_ts = time.monotonic()
             return seq
+
+    def _is_dsp_settled(self) -> bool:
+        with self._lock:
+            return (time.monotonic() - self._last_write_ts) >= self.DSP_SETTLE_SEC
 
     def _is_stale_response(self, pkt: protocol.RcspPacket) -> bool:
         """True if `pkt` answers a read that was sent before the latest user write."""
@@ -1492,11 +1596,16 @@ class RedmiNeoDaemon:
             replies = auth.feed_packet(pkt)
             for rep in replies:
                 self._send_raw(rep)
-            if auth.authenticated and not self._rfcomm_authenticated:
+            became_auth = False
+            if auth.authenticated:
                 with self._lock:
-                    self._rfcomm_authenticated = True
-                    self.state["rcsp_connected"] = True
+                    if not self._rfcomm_authenticated:
+                        self._rfcomm_authenticated = True
+                        self.state["rcsp_connected"] = True
+                        became_auth = True
+            if became_auth:
                 self._query_initial_device_state()
+                self._notify_subscribers()
             return
 
         # 2. Acknowledge device-initiated requests/notifications if required
@@ -1518,7 +1627,7 @@ class RedmiNeoDaemon:
 
         elif pkt.opcode == protocol.OP_REPORT_STATUS and pkt.is_request_or_notify:
             info = protocol.parse_report_status_tlvs(pkt.payload)
-            settled = (time.monotonic() - self._last_write_ts) >= self.DSP_SETTLE_SEC
+            settled = self._is_dsp_settled()
             if not settled:
                 for k in ("anc", "anc_level", "trans_level", "adaptive_anc"):
                     info.pop(k, None)
@@ -1528,7 +1637,7 @@ class RedmiNeoDaemon:
 
         elif pkt.opcode in (protocol.OP_GET_CONFIG, protocol.OP_NOTIFY_CONFIG):
             info = protocol.parse_config_records(pkt.payload)
-            settled = (time.monotonic() - self._last_write_ts) >= self.DSP_SETTLE_SEC
+            settled = self._is_dsp_settled()
             if pkt.is_request_or_notify and not settled:
                 for k in ("anc", "anc_level", "trans_level", "adaptive_anc"):
                     info.pop(k, None)
@@ -1579,23 +1688,27 @@ class RedmiNeoDaemon:
                 now = time.monotonic()
                 deferred_trans: str | None = None
                 with self._lock:
+                    is_auth = self._rfcomm_authenticated
+                    last_write_ts = self._last_write_ts
                     if self._pending_trans_apply is not None and now >= self._pending_trans_due:
                         if self.state.get("anc") == "transparency":
                             deferred_trans = self._pending_trans_apply
                         self._pending_trans_apply = None
-                if deferred_trans is not None and self._rfcomm_authenticated:
+                if deferred_trans is not None and is_auth:
                     self._send_raw(protocol.build_set_trans_level(self._mark_write_seq(), deferred_trans))
                     self._touch_write_ts()
                     now = time.monotonic()
+                    with self._lock:
+                        last_write_ts = self._last_write_ts
 
-                if not is_fastpair and not self._rfcomm_authenticated and not got_valid_packet and (now - start_ts >= 4.0):
+                if not is_fastpair and not is_auth and not got_valid_packet and (now - start_ts >= 4.0):
                     # Connected to a non-RCSP RFCOMM channel (e.g. vendor channel) or stale peer; drop and retry.
                     break
-                if not self._rfcomm_authenticated and not queried_fallback and (now - start_ts >= 1.0):
+                if not is_auth and not queried_fallback and (now - start_ts >= 1.0):
                     queried_fallback = True
                     self._query_initial_device_state()
-                elif self._rfcomm_authenticated:
-                    if (now - last_live_poll >= self.LIVE_POLL_INTERVAL_SEC) and (now - self._last_write_ts >= self.POLL_QUIET_AFTER_WRITE_SEC):
+                elif is_auth:
+                    if (now - last_live_poll >= self.LIVE_POLL_INTERVAL_SEC) and (now - last_write_ts >= self.POLL_QUIET_AFTER_WRITE_SEC):
                         last_live_poll = now
                         poll_tick += 1
                         self._query_live_status(full=(poll_tick % 4 == 0))
@@ -1603,8 +1716,10 @@ class RedmiNeoDaemon:
                     sock.settimeout(4.0)
         finally:
             with self._lock:
-                if self._rfcomm_sock is sock:
-                    self._close_rfcomm()
+                sock_to_close = self._detach_rfcomm_locked() if self._rfcomm_sock is sock else None
+            self._close_socket_safely(sock_to_close)
+            if sock_to_close is not None:
+                self._notify_subscribers()
 
     # ── User Commands from CLI / QML Panel ──
 
@@ -1612,21 +1727,51 @@ class RedmiNeoDaemon:
         with self._lock:
             self._last_write_ts = time.monotonic()
 
+    def _execute_rcsp_write(
+        self,
+        mutate_locked: Callable[[], list[tuple[bytes, float]]],
+        *,
+        anc_action: bool = False,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Serializes an RCSP hardware write, optimistic state update, persistence, and subscriber push."""
+        with self._write_lock:
+            if not self._require_rcsp_for_write(anc_action=anc_action):
+                return self._snapshot_state()
+            with self._lock:
+                self._begin_write()
+                self.state["error"] = None
+                frames = mutate_locked()
+            for frame, delay in frames:
+                self._send_raw(frame)
+                if delay > 0:
+                    time.sleep(delay)
+            if frames:
+                self._touch_write_ts()
+            if persist:
+                self._persist_state()
+            self._notify_subscribers()
+        return self._snapshot_state()
+
     def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or "state")
 
         if cmd == "state":
-            self.refresh_bluez(force_codec=False, min_interval=2.5)
+            fresh = bool(req.get("fresh"))
+            self.refresh_bluez(force_codec=fresh, min_interval=0.8 if fresh else 2.5)
             return self._snapshot_state()
 
         if cmd == "poll":
             with self._lock:
                 self.state["error"] = None
             self.refresh_bluez(force_codec=True)
-            if (time.monotonic() - self._last_write_ts) >= self.POLL_QUIET_AFTER_WRITE_SEC:
+            with self._lock:
+                quiet_elapsed = (time.monotonic() - self._last_write_ts) >= self.POLL_QUIET_AFTER_WRITE_SEC
+            if quiet_elapsed:
                 if self._ensure_rcsp_ready(timeout=1.2):
                     self._query_initial_device_state()
                     time.sleep(0.35)
+            self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "scan":
@@ -1637,10 +1782,12 @@ class RedmiNeoDaemon:
         if cmd == "use":
             mac = str(req.get("mac") or "").strip().upper()
             if mac:
+                sock_to_close: socket.socket | None = None
                 with self._lock:
                     if self.state.get("mac") != mac:
-                        self._close_rfcomm()
+                        sock_to_close = self._detach_rfcomm_locked()
                     self.state["mac"] = mac
+                self._close_socket_safely(sock_to_close)
                 self.refresh_bluez(force_codec=True)
             return self._snapshot_state()
 
@@ -1653,320 +1800,243 @@ class RedmiNeoDaemon:
                 if not want_connect and usb_only:
                     self.state["connecting"] = False
                     self.state["error"] = "Connected via USB-C cable — unplug cable to disconnect"
+                    self._notify_subscribers()
+                    return self._snapshot_state()
+                if not mac:
+                    self.state["connecting"] = False
+                    self.state["error"] = "No REDMI Headphones Neo MAC configured"
+                    self._notify_subscribers()
                     return self._snapshot_state()
                 self.state["connecting"] = True
                 self.state["error"] = None
-            if not mac:
+            self._notify_subscribers()
+
+            ok = False
+            err: str | None = None
+            try:
+                if not want_connect:
+                    self._close_rfcomm()
+                ok, err = bluez_connect_device(mac, want_connect)
+                time.sleep(0.35)
+                self.refresh_bluez(force_codec=True)
+                if want_connect and ok:
+                    self._ensure_rcsp_ready(timeout=1.5)
+            finally:
                 with self._lock:
                     self.state["connecting"] = False
-                    self.state["error"] = "No REDMI Headphones Neo MAC configured"
-                return self._snapshot_state()
-
-            if not want_connect:
-                self._close_rfcomm()
-
-            ok, err = bluez_connect_device(mac, want_connect)
-            time.sleep(0.35)
-            self.refresh_bluez(force_codec=True)
-            if want_connect and ok:
-                self._ensure_rcsp_ready(timeout=1.5)
-            with self._lock:
-                self.state["connecting"] = False
-                if not ok and err:
-                    self.state["error"] = err
+                    if not ok and err:
+                        self.state["error"] = err
+                self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "anc":
-            with self._write_lock:
-                mode = str(req.get("mode") or "").lower()
-                if mode == "on":
-                    mode = "anc"
-                elif mode == "cycle":
-                    with self._lock:
-                        cur_mode = str(self.state.get("anc") or "off")
-                    order = ("off", "anc", "transparency")
-                    mode = order[(order.index(cur_mode) + 1) % len(order)] if cur_mode in order else "anc"
-                if mode in protocol.ANC_MODE_TO_BYTE:
-                    if not self._require_rcsp_for_write(anc_action=True):
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        need_trans_defer = mode == "transparency" and self.state.get("anc") != "transparency"
-                        self.state["anc"] = mode
-                        self.state["error"] = None
-                        anc_lvl = str(self.state.get("anc_level") or "balanced")
-                        trans_lvl = str(self.state.get("trans_level") or "regular")
-                        adaptive = bool(self.state.get("adaptive_anc"))
-                        if mode == "transparency" and trans_lvl in protocol.TRANS_LEVEL_TO_BYTE:
-                            if need_trans_defer:
-                                self._pending_trans_apply = trans_lvl
-                                self._pending_trans_due = time.monotonic() + 0.9
-                        else:
-                            self._pending_trans_apply = None
-                    self._send_raw(protocol.build_set_anc_mode(self._mark_write_seq(), mode))
+            mode = str(req.get("mode") or "").lower()
+            if mode == "on":
+                mode = "anc"
+            elif mode == "cycle":
+                with self._lock:
+                    cur_mode = str(self.state.get("anc") or "off")
+                order = ("off", "anc", "transparency")
+                mode = order[(order.index(cur_mode) + 1) % len(order)] if cur_mode in order else "anc"
+            if mode in protocol.ANC_MODE_TO_BYTE:
+                def _mutate_anc() -> list[tuple[bytes, float]]:
+                    need_trans_defer = mode == "transparency" and self.state.get("anc") != "transparency"
+                    self.state["anc"] = mode
+                    anc_lvl = str(self.state.get("anc_level") or "balanced")
+                    trans_lvl = str(self.state.get("trans_level") or "regular")
+                    adaptive = bool(self.state.get("adaptive_anc"))
+                    if mode == "transparency" and trans_lvl in protocol.TRANS_LEVEL_TO_BYTE:
+                        if need_trans_defer:
+                            self._pending_trans_apply = trans_lvl
+                            self._pending_trans_due = time.monotonic() + 0.9
+                    else:
+                        self._pending_trans_apply = None
+
                     if mode == "anc":
-                        time.sleep(0.05)
-                        self._send_raw(protocol.build_set_adaptive_anc(self._mark_write_seq(), adaptive))
-                        time.sleep(0.03)
                         eff_lvl = (
                             "adaptive"
                             if adaptive
                             else (anc_lvl if anc_lvl in protocol.ANC_LEVEL_TO_BYTE else "balanced")
                         )
-                        self._send_raw(protocol.build_set_anc_level(self._mark_write_seq(), eff_lvl))
-                    elif (
+                        return [
+                            (protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.05),
+                            (protocol.build_set_adaptive_anc(self._mark_write_seq(), adaptive), 0.03),
+                            (protocol.build_set_anc_level(self._mark_write_seq(), eff_lvl), 0.0),
+                        ]
+                    if (
                         mode == "transparency"
                         and not need_trans_defer
                         and trans_lvl in protocol.TRANS_LEVEL_TO_BYTE
                     ):
-                        time.sleep(0.05)
-                        self._send_raw(protocol.build_set_trans_level(self._mark_write_seq(), trans_lvl))
-                    self._touch_write_ts()
-                    self._persist_state()
+                        return [
+                            (protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.05),
+                            (protocol.build_set_trans_level(self._mark_write_seq(), trans_lvl), 0.0),
+                        ]
+                    return [(protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.0)]
+
+                return self._execute_rcsp_write(_mutate_anc, anc_action=True)
             return self._snapshot_state()
 
         if cmd == "anc-level":
             level = str(req.get("level") or "").lower()
             if level in protocol.ANC_LEVEL_TO_BYTE:
-                with self._write_lock:
-                    if not self._require_rcsp_for_write(anc_action=True):
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        self._pending_trans_apply = None
-                        need_anc_mode = self.state.get("anc") != "anc"
-                        want_adaptive = level == "adaptive"
-                        self.state["anc"] = "anc"
-                        if not want_adaptive:
-                            self.state["anc_level"] = level
-                        self.state["adaptive_anc"] = want_adaptive
-                        self.state["error"] = None
+                def _mutate_anc_level() -> list[tuple[bytes, float]]:
+                    self._pending_trans_apply = None
+                    need_anc_mode = self.state.get("anc") != "anc"
+                    want_adaptive = level == "adaptive"
+                    self.state["anc"] = "anc"
+                    if not want_adaptive:
+                        self.state["anc_level"] = level
+                    self.state["adaptive_anc"] = want_adaptive
+                    frames: list[tuple[bytes, float]] = []
                     if need_anc_mode:
-                        self._send_raw(protocol.build_set_anc_mode(self._mark_write_seq(), "anc"))
-                        time.sleep(0.05)
-                    self._send_raw(protocol.build_set_adaptive_anc(self._mark_write_seq(), want_adaptive))
-                    time.sleep(0.03)
-                    self._send_raw(protocol.build_set_anc_level(self._mark_write_seq(), level))
-                    self._touch_write_ts()
-                    self._persist_state()
+                        frames.append((protocol.build_set_anc_mode(self._mark_write_seq(), "anc"), 0.05))
+                    frames.append((protocol.build_set_adaptive_anc(self._mark_write_seq(), want_adaptive), 0.03))
+                    frames.append((protocol.build_set_anc_level(self._mark_write_seq(), level), 0.0))
+                    return frames
+
+                return self._execute_rcsp_write(_mutate_anc_level, anc_action=True)
             return self._snapshot_state()
 
         if cmd == "trans-level":
             level = str(req.get("level") or "").lower()
             if level in protocol.TRANS_LEVEL_TO_BYTE:
-                with self._write_lock:
-                    if not self._require_rcsp_for_write(anc_action=True):
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        need_trans_mode = self.state.get("anc") != "transparency"
-                        self.state["anc"] = "transparency"
-                        self.state["trans_level"] = level
-                        self.state["error"] = None
-                        if need_trans_mode:
-                            self._pending_trans_apply = level
-                            self._pending_trans_due = time.monotonic() + 0.9
-                        else:
-                            self._pending_trans_apply = None
+                def _mutate_trans_level() -> list[tuple[bytes, float]]:
+                    need_trans_mode = self.state.get("anc") != "transparency"
+                    self.state["anc"] = "transparency"
+                    self.state["trans_level"] = level
                     if need_trans_mode:
-                        self._send_raw(protocol.build_set_anc_mode(self._mark_write_seq(), "transparency"))
-                    else:
-                        self._send_raw(protocol.build_set_trans_level(self._mark_write_seq(), level))
-                    self._touch_write_ts()
-                    self._persist_state()
+                        self._pending_trans_apply = level
+                        self._pending_trans_due = time.monotonic() + 0.9
+                        return [(protocol.build_set_anc_mode(self._mark_write_seq(), "transparency"), 0.0)]
+                    self._pending_trans_apply = None
+                    return [(protocol.build_set_trans_level(self._mark_write_seq(), level), 0.0)]
+
+                return self._execute_rcsp_write(_mutate_trans_level, anc_action=True)
             return self._snapshot_state()
 
         if cmd == "adaptive-anc":
             enabled = bool(req.get("enabled"))
-            with self._write_lock:
-                if not self._require_rcsp_for_write(anc_action=True):
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    if enabled:
-                        self._pending_trans_apply = None
-                    need_anc_mode = self.state.get("anc") != "anc"
-                    if need_anc_mode and enabled:
-                        self.state["anc"] = "anc"
-                    self.state["adaptive_anc"] = enabled
-                    lvl = str(self.state.get("anc_level") or "balanced")
-                    if lvl not in ("light", "balanced", "deep"):
-                        lvl = "balanced"
-                        self.state["anc_level"] = lvl
-                    self.state["error"] = None
-                if need_anc_mode and enabled:
-                    self._send_raw(protocol.build_set_anc_mode(self._mark_write_seq(), "anc"))
-                    time.sleep(0.05)
-                self._send_raw(protocol.build_set_adaptive_anc(self._mark_write_seq(), enabled))
-                time.sleep(0.03)
+
+            def _mutate_adaptive_anc() -> list[tuple[bytes, float]]:
                 if enabled:
-                    self._send_raw(protocol.build_set_anc_level(self._mark_write_seq(), "adaptive"))
-                else:
-                    self._send_raw(protocol.build_set_anc_level(self._mark_write_seq(), lvl))
-                self._touch_write_ts()
-                self._persist_state()
-            return self._snapshot_state()
+                    self._pending_trans_apply = None
+                need_anc_mode = self.state.get("anc") != "anc"
+                if need_anc_mode and enabled:
+                    self.state["anc"] = "anc"
+                self.state["adaptive_anc"] = enabled
+                lvl = str(self.state.get("anc_level") or "balanced")
+                if lvl not in ("light", "balanced", "deep"):
+                    lvl = "balanced"
+                    self.state["anc_level"] = lvl
+                frames: list[tuple[bytes, float]] = []
+                if need_anc_mode and enabled:
+                    frames.append((protocol.build_set_anc_mode(self._mark_write_seq(), "anc"), 0.05))
+                frames.append((protocol.build_set_adaptive_anc(self._mark_write_seq(), enabled), 0.03))
+                frames.append(
+                    (protocol.build_set_anc_level(self._mark_write_seq(), "adaptive" if enabled else lvl), 0.0)
+                )
+                return frames
+
+            return self._execute_rcsp_write(_mutate_adaptive_anc, anc_action=True)
 
         if cmd == "eq":
             preset = str(req.get("preset") or "").lower()
             if preset in protocol.EQ_PRESET_TO_BYTE:
-                with self._write_lock:
-                    if not self._require_rcsp_for_write():
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        self.state["eq"] = preset
-                        self.state["error"] = None
-                        bands = list(self.state.get("eq_bands") or [0] * 10)
-                    self._send_raw(protocol.build_set_eq_preset(self._mark_write_seq(), preset))
+                def _mutate_eq() -> list[tuple[bytes, float]]:
+                    self.state["eq"] = preset
+                    bands = list(self.state.get("eq_bands") or [0] * 10)
                     if preset == "custom":
-                        time.sleep(0.03)
-                        self._send_raw(protocol.build_set_eq_curve(self._mark_write_seq(), bands))
-                    self._touch_write_ts()
-                    self._persist_state()
+                        return [
+                            (protocol.build_set_eq_preset(self._mark_write_seq(), preset), 0.03),
+                            (protocol.build_set_eq_curve(self._mark_write_seq(), bands), 0.0),
+                        ]
+                    return [(protocol.build_set_eq_preset(self._mark_write_seq(), preset), 0.0)]
+
+                return self._execute_rcsp_write(_mutate_eq)
             return self._snapshot_state()
 
         if cmd == "eq-bands":
             raw_bands = req.get("bands")
             if isinstance(raw_bands, list) and len(raw_bands) == 10:
                 bands = [max(protocol.EQ_GAIN_MIN, min(protocol.EQ_GAIN_MAX, int(round(float(x))))) for x in raw_bands]
-                with self._write_lock:
-                    if not self._require_rcsp_for_write():
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        self.state["eq_bands"] = bands
-                        self.state["eq"] = "custom"
-                        self.state["error"] = None
-                    self._send_raw(protocol.build_set_eq_preset(self._mark_write_seq(), "custom"))
-                    time.sleep(0.02)
-                    self._send_raw(protocol.build_set_eq_curve(self._mark_write_seq(), bands))
-                    self._touch_write_ts()
-                    self._persist_state()
+
+                def _mutate_eq_bands() -> list[tuple[bytes, float]]:
+                    self.state["eq_bands"] = bands
+                    self.state["eq"] = "custom"
+                    return [
+                        (protocol.build_set_eq_preset(self._mark_write_seq(), "custom"), 0.02),
+                        (protocol.build_set_eq_curve(self._mark_write_seq(), bands), 0.0),
+                    ]
+
+                return self._execute_rcsp_write(_mutate_eq_bands)
             return self._snapshot_state()
 
         if cmd == "eq-reset":
             bands = [0] * 10
-            with self._write_lock:
-                if not self._require_rcsp_for_write():
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    is_custom = self.state.get("eq") == "custom"
-                    self.state["eq_bands"] = bands
-                    self.state["error"] = None
-                if not self._rfcomm_is_fastpair:
-                    self._send_raw(protocol.build_eq_reset(self._mark_write_seq()))
-                    if is_custom:
-                        time.sleep(0.03)
-                        self._send_raw(protocol.build_set_eq_curve(self._mark_write_seq(), bands))
-                    self._touch_write_ts()
-                self._persist_state()
-            return self._snapshot_state()
 
-        if cmd == "multipoint":
-            enabled = bool(req.get("enabled"))
-            with self._write_lock:
-                if not self._require_rcsp_for_write():
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    self.state["multipoint"] = enabled
-                    self.state["error"] = None
-                self._send_raw(protocol.build_set_multipoint(self._mark_write_seq(), enabled))
-                self._touch_write_ts()
-                self._persist_state()
-            return self._snapshot_state()
+            def _mutate_eq_reset() -> list[tuple[bytes, float]]:
+                is_custom = self.state.get("eq") == "custom"
+                self.state["eq_bands"] = bands
+                if self._rfcomm_is_fastpair:
+                    return []
+                if is_custom:
+                    return [
+                        (protocol.build_eq_reset(self._mark_write_seq()), 0.03),
+                        (protocol.build_set_eq_curve(self._mark_write_seq(), bands), 0.0),
+                    ]
+                return [(protocol.build_eq_reset(self._mark_write_seq()), 0.0)]
 
-        if cmd == "game-mode":
-            enabled = bool(req.get("enabled"))
-            with self._write_lock:
-                if not self._require_rcsp_for_write():
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    self.state["game_mode"] = enabled
-                    self.state["error"] = None
-                self._send_raw(protocol.build_set_game_mode(self._mark_write_seq(), enabled))
-                self._touch_write_ts()
-                self._persist_state()
-            return self._snapshot_state()
+            return self._execute_rcsp_write(_mutate_eq_reset)
 
-        if cmd == "auto-answer":
+        _BOOL_TOGGLE_BUILDERS: dict[str, tuple[str, Callable[[int, bool], bytes]]] = {
+            "multipoint": ("multipoint", protocol.build_set_multipoint),
+            "game-mode": ("game_mode", protocol.build_set_game_mode),
+            "auto-answer": ("auto_answer", protocol.build_set_auto_answer),
+            "ear-detection": ("ear_detection", protocol.build_set_ear_detection),
+        }
+        if cmd in _BOOL_TOGGLE_BUILDERS:
+            state_key, builder = _BOOL_TOGGLE_BUILDERS[cmd]
             enabled = bool(req.get("enabled"))
-            with self._write_lock:
-                if not self._require_rcsp_for_write():
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    self.state["auto_answer"] = enabled
-                    self.state["error"] = None
-                self._send_raw(protocol.build_set_auto_answer(self._mark_write_seq(), enabled))
-                self._touch_write_ts()
-                self._persist_state()
-            return self._snapshot_state()
 
-        if cmd == "ear-detection":
-            enabled = bool(req.get("enabled"))
-            with self._write_lock:
-                if not self._require_rcsp_for_write():
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    self.state["ear_detection"] = enabled
-                    self.state["error"] = None
-                self._send_raw(protocol.build_set_ear_detection(self._mark_write_seq(), enabled))
-                self._touch_write_ts()
-                self._persist_state()
-            return self._snapshot_state()
+            def _mutate_toggle() -> list[tuple[bytes, float]]:
+                self.state[state_key] = enabled
+                return [(builder(self._mark_write_seq(), enabled), 0.0)]
+
+            return self._execute_rcsp_write(_mutate_toggle)
 
         if cmd == "find":
             enabled = bool(req.get("enabled"))
-            with self._write_lock:
-                if not self._require_rcsp_for_write():
-                    return self._snapshot_state()
-                with self._lock:
-                    self._begin_write()
-                    self.state["finding"] = enabled
-                    self.state["error"] = None
+
+            def _mutate_find() -> list[tuple[bytes, float]]:
+                self.state["finding"] = enabled
                 if self._rfcomm_is_fastpair:
-                    self._send_raw(protocol.build_fastpair_ring(enabled))
-                else:
-                    self._send_raw(protocol.build_set_find_device(self._mark_write_seq(), enabled))
-                self._touch_write_ts()
-            return self._snapshot_state()
+                    return [(protocol.build_fastpair_ring(enabled), 0.0)]
+                return [(protocol.build_set_find_device(self._mark_write_seq(), enabled), 0.0)]
+
+            return self._execute_rcsp_write(_mutate_find, persist=False)
 
         if cmd == "gesture":
             slot = str(req.get("slot") or "").lower()
             action = str(req.get("action") or "").lower()
             if slot in protocol.GESTURE_SLOT_TO_BYTE and action in protocol.GESTURE_ACTION_TO_BYTE:
-                with self._write_lock:
-                    if not self._require_rcsp_for_write():
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        gestures = dict(self.state.get("gestures") or DEFAULT_GESTURES)
-                        gestures[slot] = action
-                        self.state["gestures"] = gestures
-                        self.state["error"] = None
-                    self._send_raw(protocol.build_set_gesture(self._mark_write_seq(), slot, action))
-                    self._touch_write_ts()
-                    self._persist_state()
+                def _mutate_gesture() -> list[tuple[bytes, float]]:
+                    gestures = dict(self.state.get("gestures") or DEFAULT_GESTURES)
+                    gestures[slot] = action
+                    self.state["gestures"] = gestures
+                    return [(protocol.build_set_gesture(self._mark_write_seq(), slot, action), 0.0)]
+
+                return self._execute_rcsp_write(_mutate_gesture)
             return self._snapshot_state()
 
         if cmd == "anc-cycle":
             cycle_mode = str(req.get("mode") or "").lower()
             if cycle_mode in protocol.ANC_CYCLE_TO_BYTE:
-                with self._write_lock:
-                    if not self._require_rcsp_for_write():
-                        return self._snapshot_state()
-                    with self._lock:
-                        self._begin_write()
-                        self.state["anc_cycle"] = cycle_mode
-                        self.state["error"] = None
-                    self._send_raw(protocol.build_set_anc_cycle(self._mark_write_seq(), cycle_mode))
-                    self._touch_write_ts()
-                    self._persist_state()
+                def _mutate_anc_cycle() -> list[tuple[bytes, float]]:
+                    self.state["anc_cycle"] = cycle_mode
+                    return [(protocol.build_set_anc_cycle(self._mark_write_seq(), cycle_mode), 0.0)]
+
+                return self._execute_rcsp_write(_mutate_anc_cycle)
             return self._snapshot_state()
 
         if cmd == "usb-volume":
@@ -1974,20 +2044,12 @@ class RedmiNeoDaemon:
                 sink = self.state.get("usb_sink_name")
             if sink and "volume" in req:
                 pct = max(0, min(100, int(round(float(req["volume"])))))
-                try:
-                    proc = subprocess.run(
-                        ["pactl", "set-sink-volume", str(sink), f"{pct}%"],
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                        check=False,
-                    )
-                    if proc.returncode == 0:
-                        with self._lock:
-                            self.state["usb_volume"] = pct
-                            self.state["error"] = None
-                except Exception:
-                    pass
+                proc = _run_cmd(["pactl", "set-sink-volume", str(sink), f"{pct}%"], timeout=1.5)
+                if proc is not None and proc.returncode == 0:
+                    with self._lock:
+                        self.state["usb_volume"] = pct
+                        self.state["error"] = None
+                    self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "usb-mute":
@@ -1997,40 +2059,24 @@ class RedmiNeoDaemon:
             if sink:
                 val = req.get("muted")
                 arg = ("1" if bool(val) else "0") if val is not None else "toggle"
-                try:
-                    proc = subprocess.run(
-                        ["pactl", "set-sink-mute", str(sink), arg],
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                        check=False,
-                    )
-                    if proc.returncode == 0:
-                        with self._lock:
-                            self.state["usb_muted"] = (not cur_muted) if val is None else bool(val)
-                            self.state["error"] = None
-                except Exception:
-                    pass
+                proc = _run_cmd(["pactl", "set-sink-mute", str(sink), arg], timeout=1.5)
+                if proc is not None and proc.returncode == 0:
+                    with self._lock:
+                        self.state["usb_muted"] = (not cur_muted) if val is None else bool(val)
+                        self.state["error"] = None
+                    self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "usb-set-default":
             with self._lock:
                 sink = self.state.get("usb_sink_name")
             if sink:
-                try:
-                    proc = subprocess.run(
-                        ["pactl", "set-default-sink", str(sink)],
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                        check=False,
-                    )
-                    if proc.returncode == 0:
-                        with self._lock:
-                            self.state["usb_default_audio"] = True
-                            self.state["error"] = None
-                except Exception:
-                    pass
+                proc = _run_cmd(["pactl", "set-default-sink", str(sink)], timeout=1.5)
+                if proc is not None and proc.returncode == 0:
+                    with self._lock:
+                        self.state["usb_default_audio"] = True
+                        self.state["error"] = None
+                    self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "quit":
@@ -2040,9 +2086,135 @@ class RedmiNeoDaemon:
         return self._snapshot_state()
 
 
-# ── Unix Socket Server Loop ──
+# ── Unix Socket Server Loop & Kernel Uevent Listener ──
+
+_SUBSCRIBER_SEM = threading.BoundedSemaphore(8)
+
+
+def _run_subscriber_session(
+    conn: socket.socket,
+    daemon: RedmiNeoDaemon,
+    init_req: dict[str, Any],
+    initial_tail: bytes = b"",
+) -> None:
+    """Streams live state NDJSON updates and processes bidirectional commands on a persistent socket."""
+    sub = _ClientSubscriber(conn)
+    try:
+        fresh = bool(init_req.get("fresh"))
+        daemon.refresh_bluez(force_codec=fresh, min_interval=0.8 if fresh else 2.5)
+        init_snap = daemon._snapshot_state()
+        if "gen" in init_req:
+            init_snap["gen"] = init_req["gen"]
+        if not sub.send_bytes((json.dumps(init_snap, separators=(",", ":")) + "\n").encode("utf-8")):
+            return
+        daemon.add_subscriber(sub)
+
+        buf = bytearray(initial_tail)
+        conn.settimeout(2.0)
+
+        def _process_line(raw_line: bytes) -> bool:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                return True
+            cmd_req = json.loads(text)
+            if not isinstance(cmd_req, dict):
+                cmd_req = {"cmd": "state"}
+            if cmd_req.get("cmd") == "subscribe":
+                resp = daemon._snapshot_state()
+            else:
+                _ACTIVE_SUB.sub = sub
+                try:
+                    resp = daemon.handle_command(cmd_req)
+                finally:
+                    _ACTIVE_SUB.sub = None
+            if "gen" in cmd_req:
+                resp["gen"] = cmd_req["gen"]
+            return sub.send_bytes((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+
+        while not daemon._stop_event.is_set():
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                try:
+                    if not _process_line(raw_line):
+                        return
+                except Exception as exc:
+                    err_line = (json.dumps({"error": str(exc)}) + "\n").encode("utf-8")
+                    if not sub.send_bytes(err_line):
+                        return
+            try:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > 65536:
+                    break
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+    finally:
+        daemon.remove_subscriber(sub)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _SUBSCRIBER_SEM.release()
+
+
+def _watch_kernel_uevents(daemon: RedmiNeoDaemon) -> None:
+    """Listens to NETLINK_KOBJECT_UEVENT for USB/Bluetooth/sound hotplug events."""
+    nl_sock: socket.socket | None = None
+    try:
+        nl_sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)
+        nl_sock.bind((0, 1))
+        nl_sock.settimeout(1.5)
+    except OSError:
+        if nl_sock is not None:
+            try:
+                nl_sock.close()
+            except Exception:
+                pass
+        return
+
+    try:
+        while not daemon._stop_event.is_set():
+            try:
+                data = nl_sock.recv(8192)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if (
+                b"SUBSYSTEM=usb" not in data
+                and b"SUBSYSTEM=bluetooth" not in data
+                and b"SUBSYSTEM=sound" not in data
+            ):
+                continue
+            # Debounce burst of uevents (e.g., USB composite interfaces + ALSA card creation)
+            time.sleep(0.15)
+            nl_sock.settimeout(0.0)
+            try:
+                while True:
+                    nl_sock.recv(8192)
+            except (BlockingIOError, OSError):
+                pass
+            finally:
+                nl_sock.settimeout(1.5)
+            if not daemon._stop_event.is_set():
+                daemon.refresh_bluez(force_codec=True)
+    finally:
+        try:
+            nl_sock.close()
+        except Exception:
+            pass
+
 
 def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon) -> None:
+    transferred = False
     try:
         if not verify_peer_uid(conn):
             return
@@ -2057,9 +2229,34 @@ def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon) -> None:
                 break
         if not raw:
             return
-        line = raw.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        first_line_bytes, _, tail = raw.partition(b"\n")
+        line = first_line_bytes.decode("utf-8", errors="replace").strip()
         req = json.loads(line) if line else {"cmd": "state"}
-        resp = daemon.handle_command(req if isinstance(req, dict) else {"cmd": "state"})
+        if not isinstance(req, dict):
+            req = {"cmd": "state"}
+
+        if req.get("cmd") == "subscribe":
+            if not _SUBSCRIBER_SEM.acquire(blocking=False):
+                err_payload = (json.dumps({"error": "Too many subscribers"}) + "\n").encode("utf-8")
+                conn.sendall(err_payload)
+                return
+            try:
+                t = threading.Thread(
+                    target=_run_subscriber_session,
+                    args=(conn, daemon, req, tail),
+                    daemon=True,
+                    name="redmid-sub",
+                )
+                t.start()
+                transferred = True
+                return
+            except Exception:
+                _SUBSCRIBER_SEM.release()
+                raise
+
+        resp = daemon.handle_command(req)
+        if "gen" in req:
+            resp["gen"] = req["gen"]
         out = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
         conn.sendall(out)
     except Exception as exc:
@@ -2069,10 +2266,11 @@ def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon) -> None:
         except Exception:
             pass
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if not transferred:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _code_mtimes() -> tuple[int, int]:
@@ -2092,26 +2290,27 @@ def run_server() -> int:
         pass
     sock_path = runtime_socket_path()
     sock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = sock_path.with_suffix(".lock")
 
-    # Check if an existing instance is already listening
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        return 0
+    except OSError:
+        os.close(lock_fd)
+        return 1
+
+    # Remove any stale socket from a previously crashed instance now that we hold the lock
     if sock_path.exists():
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            probe.settimeout(0.5)
-            probe.connect(str(sock_path))
-            probe.close()
-            return 0
+            if not sock_path.is_symlink():
+                sock_path.unlink()
         except OSError:
-            try:
-                if not sock_path.is_symlink():
-                    sock_path.unlink()
-            except OSError:
-                pass
-        finally:
-            try:
-                probe.close()
-            except Exception:
-                pass
+            pass
 
     boot_mtimes = _code_mtimes()
     daemon = RedmiNeoDaemon()
@@ -2138,8 +2337,17 @@ def run_server() -> int:
     server.listen(16)
     server.settimeout(1.5)
 
+    uevent_thread = threading.Thread(
+        target=_watch_kernel_uevents,
+        args=(daemon,),
+        daemon=True,
+        name="redmid-uevent",
+    )
+    uevent_thread.start()
+
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="redmid-ipc")
-    last_bg_refresh = time.monotonic()
+    last_mtime_check = time.monotonic()
+    last_bg_refresh = last_mtime_check
     try:
         while not daemon._stop_event.is_set():
             try:
@@ -2157,14 +2365,18 @@ def run_server() -> int:
                 break
 
             now = time.monotonic()
-            if now - last_bg_refresh >= 4.0:
-                last_bg_refresh = now
+            if now - last_mtime_check >= 4.0:
+                last_mtime_check = now
                 if boot_mtimes != (0, 0) and _code_mtimes() != boot_mtimes:
-                    # Plugin files updated on disk; exit cleanly so next redmictl starts fresh code
+                    # Plugin files updated on disk; exit cleanly so next client starts fresh code
                     daemon._stop_event.set()
                     break
+
+            bg_interval = 8.0 if (daemon.state.get("connected") or daemon.has_subscribers()) else 15.0
+            if now - last_bg_refresh >= bg_interval:
+                last_bg_refresh = now
                 try:
-                    executor.submit(daemon.refresh_bluez, False, 3.5)
+                    executor.submit(daemon.refresh_bluez, False, bg_interval - 1.0)
                 except RuntimeError:
                     pass
     finally:
@@ -2179,6 +2391,14 @@ def run_server() -> int:
             if sock_path.exists() and not sock_path.is_symlink():
                 sock_path.unlink()
         except Exception:
+            pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
             pass
     return 0
 
