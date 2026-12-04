@@ -31,7 +31,13 @@ def _load_redmid():
     spec = importlib.util.spec_from_loader("redmid", loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    # Python 3.12 dataclasses(slots=True) resolve the class module via sys.modules.
+    sys.modules["redmid"] = mod
+    try:
+        loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop("redmid", None)
+        raise
     return mod
 
 
