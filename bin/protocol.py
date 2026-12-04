@@ -16,6 +16,7 @@ Implements:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hmac
 import os
 import struct
 from typing import Any, Callable
@@ -452,28 +453,39 @@ class CommandAuthSession:
         self.stage = "idle"
         self.authenticated = False
         self.peer_verified = False
+        self.peer_challenged = False
         self.failed_reason: str | None = None
 
     def start(self) -> bytes:
         self.stage = "wait_50_resp"
         self.authenticated = False
         self.peer_verified = False
+        self.peer_challenged = False
         self.failed_reason = None
         seq = self._next_seq()
         return build_request(OP_AUTH_CHALLENGE, seq, b"\x01" + self.challenge)
 
     def feed_packet(self, pkt: RcspPacket) -> list[bytes]:
         replies: list[bytes] = []
+        if self.failed_reason is not None or self.authenticated or self.stage == "idle":
+            return replies
 
         if pkt.opcode == OP_AUTH_CHALLENGE and pkt.is_response:
             payload = pkt.payload
-            if len(payload) >= 17 and payload[0] == 0x01:
-                self.peer_verified = payload[1:17] == self.expected_response
-                self.stage = "wait_peer_50"
+            if (
+                pkt.status == 0x00
+                and len(payload) >= 17
+                and payload[0] == 0x01
+                and hmac.compare_digest(payload[1:17], self.expected_response)
+            ):
+                self.peer_verified = True
+                self.stage = "wait_peer_51" if self.peer_challenged else "wait_peer_50"
                 seq = self._next_seq()
                 replies.append(build_request(OP_AUTH_CONFIRM, seq, b"\x01\x00"))
             else:
-                self.failed_reason = f"Invalid 0x50 response payload: {payload.hex()}"
+                self.peer_verified = False
+                self.stage = "failed"
+                self.failed_reason = f"Invalid or mismatched 0x50 response: status={pkt.status} payload={payload.hex()}"
             return replies
 
         if pkt.opcode == OP_AUTH_CHALLENGE and pkt.is_request_or_notify:
@@ -482,21 +494,34 @@ class CommandAuthSession:
             if len(payload) >= 17 and payload[0] == 0x01:
                 peer_challenge = payload[1:17]
                 resp = safer_challenge_response(peer_challenge)
-                self.stage = "wait_peer_51"
+                self.peer_challenged = True
+                self.stage = "wait_peer_51" if self.peer_verified else "wait_50_resp"
                 replies.append(build_response(OP_AUTH_CHALLENGE, seq, b"\x01" + resp))
             else:
+                self.stage = "failed"
                 self.failed_reason = f"Invalid peer 0x50 challenge: {payload.hex()}"
             return replies
 
         if pkt.opcode == OP_AUTH_CONFIRM and pkt.is_request_or_notify:
             payload = pkt.payload
             seq = pkt.seq or 0
+            if not (self.peer_verified and self.peer_challenged):
+                self.stage = "failed"
+                self.failed_reason = "Peer sent 0x51 confirm before mutual 0x50 challenge succeeded"
+                return replies
             if len(payload) >= 2 and payload[0] == 0x01 and payload[1] == 0x00:
                 replies.append(build_response(OP_AUTH_CONFIRM, seq, b"\x01"))
                 self.stage = "done"
                 self.authenticated = True
             else:
+                self.stage = "failed"
                 self.failed_reason = f"Peer rejected auth in 0x51: {payload.hex()}"
+            return replies
+
+        if pkt.opcode == OP_AUTH_CONFIRM and pkt.is_response:
+            if pkt.status not in (None, 0x00):
+                self.stage = "failed"
+                self.failed_reason = f"Peer rejected host 0x51 confirm: status={pkt.status}"
             return replies
 
         return replies

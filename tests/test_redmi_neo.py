@@ -688,6 +688,9 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
             # 6. Manual anc-level write always sends CFG_ADAPTIVE_ANC=0 even if cached adaptive_anc was False
             sent_frames.clear()
             daemon._rfcomm_sock = mock.Mock()
+            daemon._rfcomm_mac = "A0:90:B5:F8:E2:A7"
+            daemon.state["mac"] = "A0:90:B5:F8:E2:A7"
+            daemon.state["bluetooth_connected"] = True
             daemon.state["connected"] = True
             daemon.state["adaptive_anc"] = False
             daemon.handle_command({"cmd": "anc-level", "level": "deep"})
@@ -953,7 +956,9 @@ class TestIpcSubscribeAndBroadcast(unittest.TestCase):
         ):
             daemon = redmid.RedmiNeoDaemon()
             daemon._rfcomm_sock = mock.Mock()
+            daemon._rfcomm_mac = "A0:90:B5:F8:E2:A7"
             daemon._rfcomm_authenticated = True
+            daemon.state["mac"] = "A0:90:B5:F8:E2:A7"
             daemon.state["bluetooth_connected"] = True
             daemon.state["connected"] = True
             daemon.state["rcsp_connected"] = True
@@ -1085,6 +1090,446 @@ class TestRedmictlCliValidation(unittest.TestCase):
             rc_unk = redmictl.main(["bogus"])
         self.assertEqual(rc_unk, 2)
         self.assertIn("Unknown command", json.loads(unk_buf.getvalue())["error"])
+
+
+class TestSessionBindingAndAuthEnforcement(unittest.TestCase):
+    @staticmethod
+    def _bt_device(
+        mac: str,
+        name: str,
+        *,
+        connected: bool,
+        paired: bool = True,
+        is_redmi_neo: bool,
+        uuids: list[str] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "path": f"/org/bluez/hci0/dev_{mac.replace(':', '_')}",
+            "mac": mac,
+            "name": name,
+            "alias": name,
+            "connected": connected,
+            "paired": paired,
+            "uuids": uuids if uuids is not None else ([protocol.UUID_MIUI_SPP] if is_redmi_neo else []),
+            "bluez_battery": None,
+            "beacon_battery": None,
+            "beacon_charging": False,
+            "vid": "2717" if is_redmi_neo else None,
+            "pid": "50f0" if is_redmi_neo else None,
+            "is_redmi_neo": is_redmi_neo,
+        }
+
+    def test_ignores_unrelated_connected_bluez_devices_and_rejects_unsupported_use_connect(self) -> None:
+        from unittest import mock
+
+        mouse = self._bt_device("11:22:33:44:55:66", "MX Master 3S", connected=True, is_redmi_neo=False)
+        neo = self._bt_device("A0:90:B5:F8:E2:A7", "REDMI Headphones Neo", connected=False, is_redmi_neo=True)
+
+        # Case 1: Only unrelated connected device exists -> must not select it or start RFCOMM
+        with mock.patch.object(
+            redmid, "load_config", return_value={"mac": mouse["mac"]}
+        ), mock.patch.object(redmid, "save_config", return_value=None), mock.patch.object(
+            redmid, "query_usb_redmi_neo", return_value=None
+        ), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[mouse]
+        ), mock.patch.object(
+            redmid, "query_audio_codec"
+        ) as mock_codec, mock.patch.object(
+            redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"
+        ) as mock_worker, mock.patch.object(
+            redmid, "bluez_connect_device"
+        ) as mock_bt_conn:
+            daemon = redmid.RedmiNeoDaemon()
+            daemon.refresh_bluez(force_codec=True)
+            snap = daemon._snapshot_state()
+            self.assertEqual(snap["mac"], "")
+            self.assertFalse(snap["bluetooth_connected"])
+            self.assertFalse(snap["connected"])
+            mock_codec.assert_not_called()
+            mock_worker.assert_not_called()
+
+            # Reject unsupported MAC in `use` and `connect`
+            res_use = daemon.handle_command({"cmd": "use", "mac": mouse["mac"]})
+            self.assertEqual(res_use["mac"], "")
+            self.assertIn("not a supported", res_use["error"])
+
+            res_conn = daemon.handle_command({"cmd": "connect", "mac": mouse["mac"]})
+            self.assertIn("Unsupported", res_conn["error"])
+            mock_bt_conn.assert_not_called()
+
+            res_bad = daemon.handle_command({"cmd": "use", "mac": "not-a-mac"})
+            self.assertIn("Invalid Bluetooth MAC", res_bad["error"])
+
+        # Case 2: Unrelated device is connected while supported headset is paired/disconnected -> selects Neo only
+        with mock.patch.object(
+            redmid, "load_config", return_value={"mac": mouse["mac"]}
+        ), mock.patch.object(redmid, "save_config", return_value=None), mock.patch.object(
+            redmid, "query_usb_redmi_neo", return_value=None
+        ), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[mouse, neo]
+        ), mock.patch.object(
+            redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"
+        ) as mock_worker:
+            daemon = redmid.RedmiNeoDaemon()
+            daemon.refresh_bluez(force_codec=True)
+            snap = daemon._snapshot_state()
+            self.assertEqual(snap["mac"], neo["mac"])
+            self.assertFalse(snap["bluetooth_connected"])
+            mock_worker.assert_not_called()
+
+    def test_discards_in_flight_and_active_rfcomm_sessions_on_device_switch(self) -> None:
+        from unittest import mock
+
+        mac_a = "A0:90:B5:F8:E2:A7"
+        mac_b = "A0:90:B5:F8:E2:B8"
+        dev_a = self._bt_device(mac_a, "REDMI Neo A", connected=True, is_redmi_neo=True)
+        dev_b = self._bt_device(mac_b, "REDMI Neo B", connected=True, is_redmi_neo=True)
+
+        with mock.patch.object(redmid, "load_config", return_value={"mac": mac_a}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ), mock.patch.object(redmid, "query_usb_redmi_neo", return_value=None), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[dev_a, dev_b]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.refresh_bluez(force_codec=True)
+                self.assertEqual(daemon.state["mac"], mac_a)
+                epoch_a = daemon._session_epoch
+
+            # 1. In-flight RFCOMM connect started for Headset A before switching to Headset B
+            started_connect = threading.Event()
+            release_connect = threading.Event()
+            fake_sock_a = mock.Mock()
+
+            def _slow_connect(_addr):
+                started_connect.set()
+                release_connect.wait(timeout=2.0)
+
+            fake_sock_a.connect.side_effect = _slow_connect
+
+            with mock.patch.object(redmid, "socket", wraps=socket) as mock_sock_mod, mock.patch.object(
+                daemon, "_resolve_rfcomm_candidates", return_value=([6], None)
+            ):
+                mock_sock_mod.AF_BLUETOOTH = 31
+                mock_sock_mod.BTPROTO_RFCOMM = 3
+                mock_sock_mod.socket.return_value = fake_sock_a
+
+                worker = threading.Thread(
+                    target=daemon._connect_rfcomm_worker,
+                    args=(mac_a, epoch_a),
+                    daemon=True,
+                )
+                worker.start()
+                self.assertTrue(started_connect.wait(timeout=2.0))
+
+                # User switches to Headset B while Headset A's socket.connect() is still in flight
+                with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                    daemon.handle_command({"cmd": "use", "mac": mac_b})
+                    self.assertEqual(daemon.state["mac"], mac_b)
+                    self.assertNotEqual(daemon._session_epoch, epoch_a)
+
+                release_connect.set()
+                worker.join(timeout=2.0)
+
+            # Stale socket for Headset A must be closed and never installed on daemon
+            self.assertIsNone(daemon._rfcomm_sock)
+            self.assertNotEqual(daemon._rfcomm_mac, mac_a)
+            fake_sock_a.close.assert_called()
+
+            # 2. Active session bound to Headset A is detached immediately on switch to Headset B
+            sock_active_a, peer_a = socket.socketpair()
+            try:
+                with daemon._lock:
+                    daemon.state["mac"] = mac_a
+                    daemon.state["bluetooth_connected"] = True
+                    daemon._rfcomm_sock = sock_active_a
+                    daemon._rfcomm_mac = mac_a
+                    daemon._rfcomm_epoch = daemon._session_epoch
+                    daemon._rfcomm_authenticated = True
+                    daemon.state["rcsp_connected"] = True
+
+                epoch_before_switch = daemon._rfcomm_epoch
+                with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                    daemon.handle_command({"cmd": "use", "mac": mac_b})
+
+                self.assertIsNone(daemon._rfcomm_sock)
+                self.assertFalse(daemon._rfcomm_authenticated)
+                self.assertFalse(daemon.state["rcsp_connected"])
+                self.assertEqual(daemon.state["mac"], mac_b)
+
+                # Late packet arriving on Headset A's detached socket must be ignored
+                auth = protocol.CommandAuthSession(daemon._next_seq)
+                auth.peer_verified = True
+                auth.authenticated = True
+                late_pkt = protocol.parse_frame(
+                    protocol.build_request(protocol.OP_NOTIFY_CONFIG, 9, bytes.fromhex("04000b0102"), flags=0x80)
+                )
+                assert late_pkt is not None
+                daemon.state["anc"] = "off"
+                daemon._handle_rcsp_packet(late_pkt, auth, sock=sock_active_a, mac=mac_a, epoch=epoch_before_switch)
+                self.assertEqual(daemon.state["anc"], "off")
+            finally:
+                try:
+                    sock_active_a.close()
+                except Exception:
+                    pass
+                try:
+                    peer_a.close()
+                except Exception:
+                    pass
+
+    def test_blocks_writes_and_data_until_safer_handshake_succeeds(self) -> None:
+        from unittest import mock
+
+        mac = "A0:90:B5:F8:E2:A7"
+        dev = self._bt_device(mac, "REDMI Headphones Neo", connected=True, is_redmi_neo=True)
+        daemon_sock, peer_sock = socket.socketpair()
+        saved_cfg: dict[str, object] = {}
+
+        with mock.patch.object(redmid, "load_config", return_value={"mac": mac}), mock.patch.object(
+            redmid, "save_config", side_effect=lambda d: saved_cfg.update(d)
+        ), mock.patch.object(redmid, "query_usb_redmi_neo", return_value=None), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[dev]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.refresh_bluez(force_codec=True)
+            saved_cfg.clear()
+
+            with daemon._lock:
+                epoch = daemon._session_epoch
+                daemon._rfcomm_sock = daemon_sock
+                daemon._rfcomm_mac = mac
+                daemon._rfcomm_epoch = epoch
+                daemon._rfcomm_authenticated = False
+                daemon.state["rcsp_connected"] = False
+
+            sess_thread = threading.Thread(
+                target=daemon._run_rcsp_session,
+                args=(daemon_sock, mac, epoch),
+                daemon=True,
+            )
+            sess_thread.start()
+
+            try:
+                peer_sock.settimeout(2.0)
+                parser = protocol.RcspStreamParser()
+
+                # Read host's initial 0x50 challenge
+                pkt_host_50 = None
+                while pkt_host_50 is None:
+                    for p in parser.feed(peer_sock.recv(512)):
+                        pkt_host_50 = p
+                        break
+                self.assertEqual(pkt_host_50.opcode, protocol.OP_AUTH_CHALLENGE)
+                host_challenge = pkt_host_50.payload[1:17]
+
+                # Before handshake finishes: send unauthenticated 0x0E status + 0xF4 notify (with ACK requested)
+                unauth_status = protocol.build_request(
+                    protocol.OP_REPORT_STATUS,
+                    21,
+                    bytes([0x04, 0x00, 42, 0x7F, 0x7F, 0x03, 0x04, 0x01, 0x02]),
+                    flags=0xC0,
+                )
+                unauth_cfg = protocol.build_request(
+                    protocol.OP_NOTIFY_CONFIG,
+                    22,
+                    bytes.fromhex("03000401"),
+                    flags=0xC0,
+                )
+                peer_sock.sendall(unauth_status + unauth_cfg)
+
+                # Control write before auth must fail cleanly without transmitting any control frame
+                res_unauth = daemon.handle_command({"cmd": "multipoint", "enabled": True})
+                self.assertFalse(res_unauth["multipoint"])
+                self.assertFalse(res_unauth["rcsp_connected"])
+                self.assertIn("not ready", res_unauth["error"])
+                self.assertNotIn("multipoint", saved_cfg)
+
+                # Peer must have received neither ACKs nor control writes while unauthenticated
+                peer_sock.settimeout(0.15)
+                with self.assertRaises((TimeoutError, socket.timeout)):
+                    peer_sock.recv(512)
+                self.assertIsNone(daemon.state["battery"])
+                self.assertEqual(daemon.state["anc"], "off")
+                self.assertFalse(daemon.state["rcsp_connected"])
+
+                # Now complete the 4-way SAFER+ mutual authentication handshake
+                peer_sock.settimeout(2.0)
+                peer_sock.sendall(
+                    protocol.build_response(
+                        protocol.OP_AUTH_CHALLENGE,
+                        pkt_host_50.seq or 0,
+                        b"\x01" + protocol.safer_challenge_response(host_challenge),
+                    )
+                )
+                pkt_host_51 = None
+                while pkt_host_51 is None:
+                    for p in parser.feed(peer_sock.recv(512)):
+                        pkt_host_51 = p
+                        break
+                self.assertEqual(pkt_host_51.opcode, protocol.OP_AUTH_CONFIRM)
+
+                peer_challenge = bytes([0x3C] * 16)
+                peer_sock.sendall(
+                    protocol.build_request(protocol.OP_AUTH_CHALLENGE, 30, b"\x01" + peer_challenge, flags=0xC0)
+                )
+                pkt_peer_50_resp = None
+                while pkt_peer_50_resp is None:
+                    for p in parser.feed(peer_sock.recv(512)):
+                        pkt_peer_50_resp = p
+                        break
+                self.assertEqual(pkt_peer_50_resp.opcode, protocol.OP_AUTH_CHALLENGE)
+                self.assertTrue(pkt_peer_50_resp.is_response)
+
+                peer_sock.sendall(
+                    protocol.build_request(protocol.OP_AUTH_CONFIRM, 31, b"\x01\x00", flags=0xC0)
+                )
+
+                # Wait for host 0x51 ACK and initial RCSP queries after auth completes
+                seen_opcodes: list[int] = []
+                deadline = redmid.time.monotonic() + 2.0
+                while redmid.time.monotonic() < deadline and not daemon._rfcomm_authenticated:
+                    try:
+                        for p in parser.feed(peer_sock.recv(512)):
+                            seen_opcodes.append(p.opcode)
+                    except (TimeoutError, socket.timeout):
+                        pass
+
+                self.assertTrue(daemon._rfcomm_authenticated)
+                self.assertTrue(daemon.state["rcsp_connected"])
+
+                # Authenticated status notification & control write now succeed
+                peer_sock.sendall(
+                    protocol.build_request(
+                        protocol.OP_REPORT_STATUS,
+                        32,
+                        bytes([0x04, 0x00, 81, 0x7F, 0x7F]),
+                        flags=0x80,
+                    )
+                )
+                deadline = redmid.time.monotonic() + 2.0
+                while redmid.time.monotonic() < deadline and daemon.state["battery"] != 81:
+                    redmid.time.sleep(0.02)
+                self.assertEqual(daemon.state["battery"], 81)
+
+                res_auth = daemon.handle_command({"cmd": "multipoint", "enabled": True})
+                self.assertTrue(res_auth["multipoint"])
+                self.assertIsNone(res_auth["error"])
+
+                written_frames: list[protocol.RcspPacket] = []
+                deadline = redmid.time.monotonic() + 2.0
+                while redmid.time.monotonic() < deadline:
+                    try:
+                        written_frames.extend(parser.feed(peer_sock.recv(512)))
+                        if any(
+                            p.opcode == protocol.OP_SET_CONFIG and p.payload == b"\x03\x00\x04\x01"
+                            for p in written_frames
+                        ):
+                            break
+                    except (TimeoutError, socket.timeout):
+                        pass
+                self.assertTrue(
+                    any(
+                        p.opcode == protocol.OP_SET_CONFIG and p.payload == b"\x03\x00\x04\x01"
+                        for p in written_frames
+                    )
+                )
+            finally:
+                daemon._stop_event.set()
+                try:
+                    peer_sock.close()
+                except Exception:
+                    pass
+                try:
+                    daemon_sock.close()
+                except Exception:
+                    pass
+                sess_thread.join(timeout=2.0)
+
+    def test_auth_rejects_bad_challenge_digest_and_premature_confirm(self) -> None:
+        from unittest import mock
+
+        # 1. Protocol unit check: wrong 0x50 digest and premature 0x51 confirm must both fail
+        seq_counter = 0
+
+        def next_seq() -> int:
+            nonlocal seq_counter
+            seq_counter += 1
+            return seq_counter
+
+        auth_bad = protocol.CommandAuthSession(next_seq, challenge_bytes=b"\xAA" * 16)
+        auth_bad.start()
+        bad_resp = protocol.parse_frame(
+            protocol.build_response(protocol.OP_AUTH_CHALLENGE, 1, b"\x01" + (b"\x00" * 16))
+        )
+        assert bad_resp is not None
+        self.assertEqual(auth_bad.feed_packet(bad_resp), [])
+        self.assertFalse(auth_bad.peer_verified)
+        self.assertFalse(auth_bad.authenticated)
+        self.assertIsNotNone(auth_bad.failed_reason)
+
+        auth_premature = protocol.CommandAuthSession(next_seq, challenge_bytes=b"\xBB" * 16)
+        auth_premature.start()
+        premature_51 = protocol.parse_frame(
+            protocol.build_request(protocol.OP_AUTH_CONFIRM, 2, b"\x01\x00", flags=0xC0)
+        )
+        assert premature_51 is not None
+        self.assertEqual(auth_premature.feed_packet(premature_51), [])
+        self.assertFalse(auth_premature.authenticated)
+        self.assertIsNotNone(auth_premature.failed_reason)
+
+        # 2. Daemon integration check: premature 0x51 closes socket and never marks authenticated
+        mac = "A0:90:B5:F8:E2:A7"
+        dev = self._bt_device(mac, "REDMI Headphones Neo", connected=True, is_redmi_neo=True)
+        daemon_sock, peer_sock = socket.socketpair()
+        with mock.patch.object(redmid, "load_config", return_value={"mac": mac}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ), mock.patch.object(redmid, "query_usb_redmi_neo", return_value=None), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[dev]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.refresh_bluez(force_codec=True)
+            with daemon._lock:
+                epoch = daemon._session_epoch
+                daemon._rfcomm_sock = daemon_sock
+                daemon._rfcomm_mac = mac
+                daemon._rfcomm_epoch = epoch
+
+            sess_thread = threading.Thread(
+                target=daemon._run_rcsp_session,
+                args=(daemon_sock, mac, epoch),
+                daemon=True,
+            )
+            sess_thread.start()
+            try:
+                peer_sock.settimeout(2.0)
+                peer_sock.recv(512)  # consume initial 0x50 challenge
+                peer_sock.sendall(
+                    protocol.build_request(protocol.OP_AUTH_CONFIRM, 5, b"\x01\x00", flags=0xC0)
+                )
+                sess_thread.join(timeout=2.0)
+                self.assertFalse(sess_thread.is_alive())
+                self.assertFalse(daemon._rfcomm_authenticated)
+                self.assertFalse(daemon.state["rcsp_connected"])
+                self.assertIsNone(daemon._rfcomm_sock)
+            finally:
+                daemon._stop_event.set()
+                try:
+                    peer_sock.close()
+                except Exception:
+                    pass
+                try:
+                    daemon_sock.close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

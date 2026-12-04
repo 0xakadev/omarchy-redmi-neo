@@ -804,6 +804,8 @@ DEFAULT_GESTURES = {
     "long": "anc_cycle",
 }
 
+_MAC_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$")
+
 
 _ACTIVE_SUB = threading.local()
 
@@ -841,12 +843,16 @@ class RedmiNeoDaemon:
         self._last_broadcast_line = b""
         self._cfg = load_config()
         self._seq = 0
+        self._session_epoch = 0
         self._rfcomm_sock: socket.socket | None = None
         self._rfcomm_mac: str | None = None
+        self._rfcomm_epoch = 0
         self._rfcomm_channel: int | None = None
-        self._rfcomm_is_fastpair = False
         self._rfcomm_authenticated = False
-        self._connecting_rfcomm = False
+        self._connecting_mac: str | None = None
+        self._connecting_epoch = 0
+        self._has_bluez_snapshot = False
+        self._supported_macs: set[str] = set()
         self._last_rfcomm_attempt = 0.0
         self._last_bluez_refresh = 0.0
         self._last_bluez_devices: list[dict[str, Any]] = []
@@ -869,6 +875,9 @@ class RedmiNeoDaemon:
         self._last_saved_cfg: str | None = None
         self._stop_event = threading.Event()
 
+        raw_cfg_mac = str(self._cfg.get("mac") or "").strip().upper()
+        initial_mac = raw_cfg_mac if _MAC_RE.match(raw_cfg_mac) else ""
+
         # Initialize state from persisted config so the UI always has rich context
         self.state: dict[str, Any] = {
             "connected": False,
@@ -878,7 +887,7 @@ class RedmiNeoDaemon:
             "rcsp_connected": False,
             "connecting": False,
             "name": self._cfg.get("name", protocol.DEVICE_NAME_DEFAULT),
-            "mac": self._cfg.get("mac", ""),
+            "mac": initial_mac,
             "model": protocol.MODEL_ID,
             "sale_model": protocol.SALE_MODEL,
             "vid": self._cfg.get("vid", "2717"),
@@ -935,6 +944,74 @@ class RedmiNeoDaemon:
         self._bt_battery_cache: int | None = self.state.get("battery")
         if len(self.state["eq_bands"]) != 10:
             self.state["eq_bands"] = [0] * 10
+
+    @property
+    def _connecting_rfcomm(self) -> bool:
+        return self._connecting_mac is not None
+
+    def _is_supported_mac_locked(self, mac: str) -> bool:
+        if not mac or not _MAC_RE.match(mac):
+            return False
+        if self._has_bluez_snapshot:
+            return mac in self._supported_macs
+        return True
+
+    def _is_selected_supported_mac_locked(self, mac: str) -> bool:
+        selected = str(self.state.get("mac") or "").strip().upper()
+        return (
+            bool(mac)
+            and mac == selected
+            and bool(self.state.get("bluetooth_connected"))
+            and self._is_supported_mac_locked(mac)
+        )
+
+    def _is_session_bound_locked(self, sock: socket.socket, mac: str, epoch: int) -> bool:
+        return (
+            self._rfcomm_sock is sock
+            and self._rfcomm_epoch == epoch
+            and self._rfcomm_mac == mac
+            and self._is_selected_supported_mac_locked(mac)
+        )
+
+    def _is_rcsp_session_ready_locked(
+        self,
+        sock: socket.socket | None = None,
+        epoch: int | None = None,
+    ) -> bool:
+        if self._rfcomm_sock is None or not self._rfcomm_authenticated or not self._rfcomm_mac:
+            return False
+        if sock is not None and self._rfcomm_sock is not sock:
+            return False
+        if epoch is not None and self._rfcomm_epoch != epoch:
+            return False
+        return self._is_selected_supported_mac_locked(self._rfcomm_mac)
+
+    def _reset_headset_telemetry_locked(self) -> None:
+        self.state["firmware"] = None
+        self.state["battery"] = None
+        self.state["battery_left"] = None
+        self.state["battery_right"] = None
+        self.state["battery_case"] = None
+        self.state["battery_source"] = None
+        self.state["charging"] = bool(self.state.get("usb_connected"))
+        self.state["codec"] = None
+        self.state["profile"] = None
+        self.state["finding"] = False
+
+    def _start_rfcomm_connect_locked(self, mac: str, now: float | None = None) -> None:
+        if self._rfcomm_sock is not None or self._connecting_mac == mac:
+            return
+        if not self._is_selected_supported_mac_locked(mac):
+            return
+        epoch = self._session_epoch
+        self._last_rfcomm_attempt = now if now is not None else time.monotonic()
+        self._connecting_mac = mac
+        self._connecting_epoch = epoch
+        threading.Thread(
+            target=self._connect_rfcomm_worker,
+            args=(mac, epoch),
+            daemon=True,
+        ).start()
 
     def _next_seq(self) -> int:
         with self._lock:
@@ -1073,31 +1150,32 @@ class RedmiNeoDaemon:
             else:
                 devices = list(self._last_bluez_devices)
 
+            supported_devices = [d for d in devices if d.get("is_redmi_neo")]
             chosen: dict[str, Any] | None = None
-            # 1. Match preferred MAC if present
+            # 1. Match preferred MAC if present and supported
             if preferred_mac:
-                for d in devices:
+                for d in supported_devices:
                     if d["mac"] == preferred_mac:
                         chosen = d
                         break
 
             # 2. Match connected REDMI Headphones Neo candidate
             if chosen is None:
-                for d in devices:
-                    if d.get("is_redmi_neo") and d.get("connected"):
+                for d in supported_devices:
+                    if d.get("connected"):
                         chosen = d
                         break
 
             # 3. Match any paired REDMI Headphones Neo candidate
             if chosen is None:
-                for d in devices:
-                    if d.get("is_redmi_neo"):
+                for d in supported_devices:
+                    if d.get("paired"):
                         chosen = d
                         break
 
-            # 4. Fallback to first connected or paired device
-            if chosen is None and devices:
-                chosen = next((d for d in devices if d.get("connected")), devices[0])
+            # 4. Fallback to first known supported candidate only (never an unrelated device)
+            if chosen is None and supported_devices:
+                chosen = supported_devices[0]
 
             bt_connected = bool(chosen and chosen.get("connected"))
             audio_info: dict[str, str | None] | None = None
@@ -1130,6 +1208,8 @@ class RedmiNeoDaemon:
             sock_to_close: socket.socket | None = None
             with self._lock:
                 if need_bluez:
+                    self._has_bluez_snapshot = True
+                    self._supported_macs = {d["mac"] for d in supported_devices}
                     ui_devices = [
                         {
                             "mac": d["mac"],
@@ -1222,6 +1302,18 @@ class RedmiNeoDaemon:
                 has_live_batt = False
                 if chosen is not None:
                     mac = chosen["mac"]
+                    if preferred_mac and preferred_mac != mac:
+                        sock_to_close = self._detach_rfcomm_locked()
+                        self._last_rfcomm_attempt = 0.0
+                        self._reset_headset_telemetry_locked()
+                    elif self._rfcomm_sock is not None and self._rfcomm_mac != mac:
+                        sock_to_close = self._detach_rfcomm_locked()
+                        self._last_rfcomm_attempt = 0.0
+                    elif self._connecting_mac is not None and self._connecting_mac != mac:
+                        self._session_epoch += 1
+                        self._connecting_mac = None
+                        self._last_rfcomm_attempt = 0.0
+
                     self.state["mac"] = mac
                     self.state["name"] = chosen.get("alias") or chosen.get("name") or protocol.DEVICE_NAME_DEFAULT
                     if chosen.get("vid"):
@@ -1244,11 +1336,28 @@ class RedmiNeoDaemon:
                         self.state["charging"] = bool(chosen.get("beacon_charging", False)) or usb_connected
                         self.state["battery_source"] = "beacon"
                         has_live_batt = True
+                elif preferred_mac and any(
+                    d["mac"] == preferred_mac and not d.get("is_redmi_neo") for d in devices
+                ):
+                    sock_to_close = self._detach_rfcomm_locked()
+                    self._last_rfcomm_attempt = 0.0
+                    self._reset_headset_telemetry_locked()
+                    self.state["mac"] = ""
+                    self.state["name"] = (
+                        (usb_dev.get("product") if usb_dev is not None else None)
+                        or protocol.DEVICE_NAME_DEFAULT
+                    )
 
                 if not bt_connected:
                     self.state["rcsp_connected"] = False
-                    if was_bt_connected:
-                        sock_to_close = self._detach_rfcomm_locked()
+                    if (
+                        self._rfcomm_sock is not None
+                        or self._connecting_mac is not None
+                        or was_bt_connected
+                    ):
+                        detached = self._detach_rfcomm_locked()
+                        if sock_to_close is None:
+                            sock_to_close = detached
                     if not usb_connected:
                         self.state["finding"] = False
 
@@ -1288,16 +1397,10 @@ class RedmiNeoDaemon:
                     mac = chosen["mac"]
                     if (
                         self._rfcomm_sock is None
-                        and not self._connecting_rfcomm
+                        and self._connecting_mac != mac
                         and (now - self._last_rfcomm_attempt > 1.5)
                     ):
-                        self._last_rfcomm_attempt = now
-                        self._connecting_rfcomm = True
-                        threading.Thread(
-                            target=self._connect_rfcomm_worker,
-                            args=(mac,),
-                            daemon=True,
-                        ).start()
+                        self._start_rfcomm_connect_locked(mac, now=now)
 
         self._close_socket_safely(sock_to_close)
         self._persist_state()
@@ -1318,12 +1421,18 @@ class RedmiNeoDaemon:
         except Exception:
             pass
 
-    def _detach_rfcomm_locked(self) -> socket.socket | None:
+    def _detach_rfcomm_locked(self, bump_epoch: bool = True) -> socket.socket | None:
         """Detaches and clears the active RFCOMM socket. Caller must hold `self._lock`."""
+        if bump_epoch:
+            self._session_epoch += 1
+            self._connecting_mac = None
         sock = self._rfcomm_sock
         self._rfcomm_sock = None
+        self._rfcomm_mac = None
+        self._rfcomm_channel = None
         self._rfcomm_authenticated = False
         self._pending_reads.clear()
+        self._pending_trans_apply = None
         self.state["rcsp_connected"] = False
         return sock
 
@@ -1334,7 +1443,7 @@ class RedmiNeoDaemon:
         if sock is not None:
             self._notify_subscribers()
 
-    def _resolve_rfcomm_candidates(self, mac: str) -> tuple[list[int], int | None]:
+    def _resolve_rfcomm_candidates(self, mac: str, epoch: int | None = None) -> tuple[list[int], int | None]:
         """Resolves RFCOMM candidate channels exclusively for the Xiaomi RCSP/MMA control service."""
         with self._lock:
             cached = self._channel_cache.get(mac)
@@ -1356,19 +1465,31 @@ class RedmiNeoDaemon:
         if sdp_found:
             with self._lock:
                 # Single-entry cache: only the currently selected headset is ever kept.
-                self._channel_cache = {mac: list(channels)}
+                if epoch is None or (self._session_epoch == epoch and self.state.get("mac") == mac):
+                    self._channel_cache = {mac: list(channels)}
         return channels, None
 
-    def _connect_rfcomm_worker(self, mac: str) -> None:
+    def _connect_rfcomm_worker(self, mac: str, epoch: int) -> None:
+        def _is_stale_attempt_locked() -> bool:
+            return (
+                self._stop_event.is_set()
+                or self._session_epoch != epoch
+                or self._rfcomm_sock is not None
+                or not self._is_selected_supported_mac_locked(mac)
+            )
+
         try:
-            candidates, _ = self._resolve_rfcomm_candidates(mac)
+            with self._lock:
+                if _is_stale_attempt_locked():
+                    return
+            candidates, _ = self._resolve_rfcomm_candidates(mac, epoch=epoch)
             connected_sock: socket.socket | None = None
             used_channel: int | None = None
 
             for attempt in range(3):
                 for ch in candidates:
                     with self._lock:
-                        if not self.state.get("bluetooth_connected") or self._stop_event.is_set():
+                        if _is_stale_attempt_locked():
                             return
                     s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
                     try:
@@ -1378,12 +1499,12 @@ class RedmiNeoDaemon:
                         used_channel = ch
                         break
                     except OSError:
-                        try:
-                            s.close()
-                        except Exception:
-                            pass
+                        self._close_socket_safely(s)
                 if connected_sock is not None:
                     break
+                with self._lock:
+                    if _is_stale_attempt_locked():
+                        return
                 time.sleep(0.35)
 
             if connected_sock is None:
@@ -1393,74 +1514,100 @@ class RedmiNeoDaemon:
                 return
 
             with self._lock:
-                stale = self._rfcomm_sock is not None or not self.state.get("bluetooth_connected")
+                stale = _is_stale_attempt_locked()
                 if not stale:
                     self._rfcomm_sock = connected_sock
                     self._rfcomm_mac = mac
+                    self._rfcomm_epoch = epoch
                     self._rfcomm_channel = used_channel
-                    self._rfcomm_is_fastpair = False
+                    self._rfcomm_authenticated = False
+                    self.state["rcsp_connected"] = False
                     self.state["error"] = None
+                    if self._connecting_epoch == epoch:
+                        self._connecting_mac = None
             if stale:
-                try:
-                    connected_sock.close()
-                except Exception:
-                    pass
+                self._close_socket_safely(connected_sock)
                 return
 
-            # Perform SAFER+ authentication handshake + RCSP stream session
-            self._run_rcsp_session(connected_sock, is_fastpair=False)
+            # Perform SAFER+ mutual authentication handshake + RCSP stream session
+            self._run_rcsp_session(connected_sock, mac=mac, epoch=epoch)
         except Exception:
             pass
         finally:
             with self._lock:
-                self._connecting_rfcomm = False
+                if self._connecting_epoch == epoch:
+                    self._connecting_mac = None
 
     def _ensure_rcsp_ready(self, timeout: float = 1.5) -> bool:
-        """Ensures the RCSP RFCOMM session is connected and authenticated before sending commands."""
+        """Ensures the RCSP RFCOMM session is connected, bound, and authenticated before sending commands."""
+        sock_to_close: socket.socket | None = None
         with self._lock:
-            if self._rfcomm_sock is not None and self._rfcomm_authenticated:
+            if self._is_rcsp_session_ready_locked():
                 return True
-            bt_connected = bool(self.state.get("bluetooth_connected"))
             mac = str(self.state.get("mac") or "").strip().upper()
-            if not bt_connected or not mac:
+            if not self._is_selected_supported_mac_locked(mac):
                 return False
-            if self._rfcomm_sock is None and not self._connecting_rfcomm:
-                self._last_rfcomm_attempt = time.monotonic()
-                self._connecting_rfcomm = True
-                threading.Thread(
-                    target=self._connect_rfcomm_worker,
-                    args=(mac,),
-                    daemon=True,
-                ).start()
+            if self._rfcomm_sock is not None and self._rfcomm_mac != mac:
+                sock_to_close = self._detach_rfcomm_locked()
+            if self._rfcomm_sock is None and self._connecting_mac != mac:
+                self._start_rfcomm_connect_locked(mac)
+        self._close_socket_safely(sock_to_close)
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
-                if self._rfcomm_sock is not None and self._rfcomm_authenticated:
+                if self._is_rcsp_session_ready_locked():
                     return True
+                if not self._is_selected_supported_mac_locked(mac):
+                    return False
             time.sleep(0.05)
         with self._lock:
-            return self._rfcomm_sock is not None
+            return self._is_rcsp_session_ready_locked()
+
+    def _set_rcsp_unavailable_error_locked(self, anc_action: bool = False) -> None:
+        if self.state.get("usb_connected") and not self.state.get("bluetooth_connected"):
+            if anc_action:
+                self.state["error"] = "ANC cannot be used over USB-C cable — default mode is Off"
+            else:
+                self.state["error"] = "USB-C cable mode: this setting requires Bluetooth"
+        elif self.state.get("bluetooth_connected"):
+            self.state["error"] = "Bluetooth RCSP session not ready yet — please retry"
+        else:
+            self.state["error"] = "Connect headphones via Bluetooth to change hardware settings"
 
     def _require_rcsp_for_write(self, anc_action: bool = False) -> bool:
         """Verifies RCSP availability before modifying device settings, setting an honest error otherwise."""
         if self._ensure_rcsp_ready():
             return True
         with self._lock:
-            if self.state.get("usb_connected") and not self.state.get("bluetooth_connected"):
-                if anc_action:
-                    self.state["error"] = "ANC cannot be used over USB-C cable — default mode is Off"
-                else:
-                    self.state["error"] = "USB-C cable mode: this setting requires Bluetooth"
-            elif self.state.get("bluetooth_connected"):
-                self.state["error"] = "Bluetooth RCSP session not ready yet — please retry"
-            else:
-                self.state["error"] = "Connect headphones via Bluetooth to change hardware settings"
+            self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
         self._notify_subscribers()
         return False
 
+    def _send_auth_frame(self, sock: socket.socket, mac: str, epoch: int, data: bytes) -> bool:
+        """Sends a SAFER+ authentication frame on `sock` while still bound to `(mac, epoch)`."""
+        with self._lock:
+            if not self._is_session_bound_locked(sock, mac, epoch):
+                return False
+        try:
+            sock.sendall(data)
+            return True
+        except OSError:
+            with self._lock:
+                sock_to_close = (
+                    self._detach_rfcomm_locked(bump_epoch=False)
+                    if self._rfcomm_sock is sock
+                    else None
+                )
+            self._close_socket_safely(sock_to_close)
+            if sock_to_close is not None:
+                self._notify_subscribers()
+            return False
+
     def _send_raw(self, data: bytes) -> bool:
         with self._lock:
+            if not self._is_rcsp_session_ready_locked():
+                return False
             sock = self._rfcomm_sock
         if sock is None:
             return False
@@ -1468,12 +1615,24 @@ class RedmiNeoDaemon:
             sock.sendall(data)
             return True
         except OSError:
-            self._close_rfcomm()
+            with self._lock:
+                sock_to_close = (
+                    self._detach_rfcomm_locked(bump_epoch=False)
+                    if self._rfcomm_sock is sock
+                    else None
+                )
+            self._close_socket_safely(sock_to_close)
+            if sock_to_close is not None:
+                self._notify_subscribers()
             return False
 
     def _send_read(self, build: Any, *args: Any) -> bool:
         """Sends a read request and records its send time so its answer can be aged later."""
         with self._lock:
+            if not self._rfcomm_authenticated:
+                return False
+            if self._rfcomm_mac is not None and not self._is_selected_supported_mac_locked(self._rfcomm_mac):
+                return False
             seq = self._next_seq()
             now = time.monotonic()
             # A seq slot is reused every 256 frames; drop anything older than 10 s so the
@@ -1482,7 +1641,11 @@ class RedmiNeoDaemon:
                 for old_seq in [s for s, ts in self._pending_reads.items() if now - ts > 10.0]:
                     del self._pending_reads[old_seq]
             self._pending_reads[seq] = now
-        return self._send_raw(build(seq, *args))
+        if not self._send_raw(build(seq, *args)):
+            with self._lock:
+                self._pending_reads.pop(seq, None)
+            return False
+        return True
 
     def _send_reads(self, requests: list[tuple[Any, ...]], gap: float) -> None:
         for req in requests:
@@ -1540,6 +1703,10 @@ class RedmiNeoDaemon:
             return
         with self._lock:
             if from_rcsp:
+                if not self._rfcomm_authenticated:
+                    return
+                if self._rfcomm_mac is not None and not self._is_selected_supported_mac_locked(self._rfcomm_mac):
+                    return
                 self.state["rcsp_connected"] = True
             for k, v in updates.items():
                 if k == "gestures" and isinstance(v, dict):
@@ -1590,15 +1757,46 @@ class RedmiNeoDaemon:
             self._last_adaptive_check = now
         self._send_read(protocol.build_get_config, protocol.CFG_ADAPTIVE_ANC)
 
-    def _handle_rcsp_packet(self, pkt: protocol.RcspPacket, auth: protocol.CommandAuthSession) -> None:
+    def _handle_rcsp_packet(
+        self,
+        pkt: protocol.RcspPacket,
+        auth: protocol.CommandAuthSession,
+        sock: socket.socket | None = None,
+        mac: str | None = None,
+        epoch: int | None = None,
+    ) -> None:
         # 1. Handle SAFER+ mutual authentication packets (0x50 / 0x51)
         if pkt.opcode in (protocol.OP_AUTH_CHALLENGE, protocol.OP_AUTH_CONFIRM):
-            replies = auth.feed_packet(pkt)
-            for rep in replies:
-                self._send_raw(rep)
-            became_auth = False
-            if auth.authenticated:
+            if sock is not None:
                 with self._lock:
+                    if mac is None or epoch is None or not self._is_session_bound_locked(sock, mac, epoch):
+                        return
+            replies = auth.feed_packet(pkt)
+            if auth.failed_reason is not None:
+                if sock is not None:
+                    with self._lock:
+                        sock_to_close = (
+                            self._detach_rfcomm_locked(bump_epoch=False)
+                            if self._rfcomm_sock is sock
+                            else None
+                        )
+                    self._close_socket_safely(sock_to_close)
+                    if sock_to_close is not None:
+                        self._notify_subscribers()
+                return
+            for rep in replies:
+                if sock is not None:
+                    assert mac is not None and epoch is not None
+                    if not self._send_auth_frame(sock, mac, epoch, rep):
+                        return
+                else:
+                    self._send_raw(rep)
+            became_auth = False
+            if auth.authenticated and auth.peer_verified:
+                with self._lock:
+                    if sock is not None:
+                        if mac is None or epoch is None or not self._is_session_bound_locked(sock, mac, epoch):
+                            return
                     if not self._rfcomm_authenticated:
                         self._rfcomm_authenticated = True
                         self.state["rcsp_connected"] = True
@@ -1606,6 +1804,22 @@ class RedmiNeoDaemon:
             if became_auth:
                 self._query_initial_device_state()
                 self._notify_subscribers()
+            return
+
+        with self._lock:
+            if sock is not None:
+                authorized = (
+                    auth.authenticated
+                    and auth.peer_verified
+                    and mac is not None
+                    and epoch is not None
+                    and self._is_rcsp_session_ready_locked(sock=sock, epoch=epoch)
+                )
+            else:
+                authorized = self._rfcomm_authenticated and (
+                    self._rfcomm_mac is None or self._is_selected_supported_mac_locked(self._rfcomm_mac)
+                )
+        if not authorized:
             return
 
         # 2. Acknowledge device-initiated requests/notifications if required
@@ -1645,78 +1859,79 @@ class RedmiNeoDaemon:
             if pkt.is_request_or_notify and settled and "anc_level" in info and "adaptive_anc" not in info:
                 self._maybe_query_adaptive_anc()
 
-    def _run_rcsp_session(self, sock: socket.socket, is_fastpair: bool = False) -> None:
+    def _run_rcsp_session(self, sock: socket.socket, mac: str, epoch: int) -> None:
         parser = protocol.RcspStreamParser()
-        fp_parser = protocol.FastPairStreamParser() if is_fastpair else None
         with self._lock:
+            if not self._is_session_bound_locked(sock, mac, epoch):
+                return
             self._seq = 0
             self._pending_reads.clear()
         auth = protocol.CommandAuthSession(self._next_seq)
 
-        if not is_fastpair:
-            # Start SAFER+ mutual authentication handshake on MIUI RCSP channel
-            self._send_raw(auth.start())
+        # Start SAFER+ mutual authentication handshake on MIUI RCSP channel
+        if not self._send_auth_frame(sock, mac, epoch, auth.start()):
+            return
         sock.settimeout(0.4)
-        queried_fallback = is_fastpair
         start_ts = time.monotonic()
         last_live_poll = start_ts
         poll_tick = 0
-        got_valid_packet = False
 
         try:
             while not self._stop_event.is_set():
                 with self._lock:
-                    if self._rfcomm_sock is not sock:
+                    if not self._is_session_bound_locked(sock, mac, epoch):
                         break
                 try:
                     chunk = sock.recv(512)
                     if not chunk:
                         break
-                    if is_fastpair and fp_parser is not None and protocol.FRAME_HEAD not in chunk:
-                        fp_updates = fp_parser.feed(chunk)
-                        if fp_updates:
-                            self._apply_parsed_updates(fp_updates, from_rcsp=False)
-                    else:
-                        for pkt in parser.feed(chunk):
-                            got_valid_packet = True
-                            self._handle_rcsp_packet(pkt, auth)
+                    for pkt in parser.feed(chunk):
+                        with self._lock:
+                            still_bound = self._is_session_bound_locked(sock, mac, epoch)
+                        if not still_bound or auth.failed_reason is not None:
+                            break
+                        self._handle_rcsp_packet(pkt, auth, sock=sock, mac=mac, epoch=epoch)
                 except socket.timeout:
                     pass
                 except OSError:
                     break
 
+                if auth.failed_reason is not None:
+                    break
+
                 now = time.monotonic()
                 deferred_trans: str | None = None
                 with self._lock:
-                    is_auth = self._rfcomm_authenticated
+                    if not self._is_session_bound_locked(sock, mac, epoch):
+                        break
+                    is_auth = self._is_rcsp_session_ready_locked(sock=sock, epoch=epoch)
                     last_write_ts = self._last_write_ts
-                    if self._pending_trans_apply is not None and now >= self._pending_trans_due:
+                    if is_auth and self._pending_trans_apply is not None and now >= self._pending_trans_due:
                         if self.state.get("anc") == "transparency":
                             deferred_trans = self._pending_trans_apply
                         self._pending_trans_apply = None
                 if deferred_trans is not None and is_auth:
-                    self._send_raw(protocol.build_set_trans_level(self._mark_write_seq(), deferred_trans))
-                    self._touch_write_ts()
-                    now = time.monotonic()
-                    with self._lock:
-                        last_write_ts = self._last_write_ts
+                    if self._send_raw(protocol.build_set_trans_level(self._mark_write_seq(), deferred_trans)):
+                        self._touch_write_ts()
+                        now = time.monotonic()
+                        with self._lock:
+                            last_write_ts = self._last_write_ts
 
-                if not is_fastpair and not is_auth and not got_valid_packet and (now - start_ts >= 4.0):
-                    # Connected to a non-RCSP RFCOMM channel (e.g. vendor channel) or stale peer; drop and retry.
+                if not is_auth and (now - start_ts >= 4.0):
+                    # Peer failed to complete SAFER+ mutual auth in time; drop and retry.
                     break
-                if not is_auth and not queried_fallback and (now - start_ts >= 1.0):
-                    queried_fallback = True
-                    self._query_initial_device_state()
-                elif is_auth:
+                if is_auth:
                     if (now - last_live_poll >= self.LIVE_POLL_INTERVAL_SEC) and (now - last_write_ts >= self.POLL_QUIET_AFTER_WRITE_SEC):
                         last_live_poll = now
                         poll_tick += 1
                         self._query_live_status(full=(poll_tick % 4 == 0))
-                elif is_fastpair:
-                    sock.settimeout(4.0)
         finally:
             with self._lock:
-                sock_to_close = self._detach_rfcomm_locked() if self._rfcomm_sock is sock else None
+                sock_to_close = (
+                    self._detach_rfcomm_locked(bump_epoch=False)
+                    if self._rfcomm_sock is sock
+                    else None
+                )
             self._close_socket_safely(sock_to_close)
             if sock_to_close is not None:
                 self._notify_subscribers()
@@ -1726,6 +1941,22 @@ class RedmiNeoDaemon:
     def _touch_write_ts(self) -> None:
         with self._lock:
             self._last_write_ts = time.monotonic()
+
+    _WRITABLE_SETTINGS_KEYS = (
+        "anc",
+        "anc_level",
+        "trans_level",
+        "adaptive_anc",
+        "eq",
+        "eq_bands",
+        "multipoint",
+        "game_mode",
+        "auto_answer",
+        "ear_detection",
+        "finding",
+        "gestures",
+        "anc_cycle",
+    )
 
     def _execute_rcsp_write(
         self,
@@ -1739,13 +1970,51 @@ class RedmiNeoDaemon:
             if not self._require_rcsp_for_write(anc_action=anc_action):
                 return self._snapshot_state()
             with self._lock:
-                self._begin_write()
-                self.state["error"] = None
-                frames = mutate_locked()
-            for frame, delay in frames:
-                self._send_raw(frame)
-                if delay > 0:
+                if not self._is_rcsp_session_ready_locked():
+                    self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
+                    ready_now = False
+                else:
+                    ready_now = True
+                    target_sock = self._rfcomm_sock
+                    target_epoch = self._rfcomm_epoch
+                    prev_snap = self._snapshot_state()
+                    prev_pending_trans = (self._pending_trans_apply, self._pending_trans_due)
+                    self._begin_write()
+                    self.state["error"] = None
+                    frames = mutate_locked()
+            if not ready_now:
+                self._notify_subscribers()
+                return self._snapshot_state()
+
+            send_ok = True
+            for idx, (frame, delay) in enumerate(frames):
+                with self._lock:
+                    still_ready = self._is_rcsp_session_ready_locked(
+                        sock=target_sock,
+                        epoch=target_epoch,
+                    )
+                if not still_ready or not self._send_raw(frame):
+                    send_ok = False
+                    break
+                if delay > 0 and idx + 1 < len(frames):
                     time.sleep(delay)
+
+            if not send_ok:
+                with self._lock:
+                    if self._session_epoch == target_epoch:
+                        for key in self._WRITABLE_SETTINGS_KEYS:
+                            val = prev_snap.get(key)
+                            if key == "eq_bands":
+                                self.state[key] = list(val or [0] * 10)
+                            elif key == "gestures":
+                                self.state[key] = dict(val or DEFAULT_GESTURES)
+                            else:
+                                self.state[key] = val
+                        self._pending_trans_apply, self._pending_trans_due = prev_pending_trans
+                        self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
+                self._notify_subscribers()
+                return self._snapshot_state()
+
             if frames:
                 self._touch_write_ts()
             if persist:
@@ -1781,40 +2050,75 @@ class RedmiNeoDaemon:
 
         if cmd == "use":
             mac = str(req.get("mac") or "").strip().upper()
-            if mac:
-                sock_to_close: socket.socket | None = None
+            if not _MAC_RE.match(mac):
                 with self._lock:
+                    self.state["error"] = "Invalid Bluetooth MAC address"
+                self._notify_subscribers()
+                return self._snapshot_state()
+            self.refresh_bluez(force_codec=False, min_interval=0.0)
+            sock_to_close: socket.socket | None = None
+            unsupported = False
+            with self._lock:
+                if mac not in self._supported_macs:
+                    self.state["error"] = "Selected Bluetooth device is not a supported REDMI Headphones Neo"
+                    unsupported = True
+                else:
                     if self.state.get("mac") != mac:
                         sock_to_close = self._detach_rfcomm_locked()
+                        self._last_rfcomm_attempt = 0.0
+                        self._reset_headset_telemetry_locked()
                     self.state["mac"] = mac
-                self._close_socket_safely(sock_to_close)
-                self.refresh_bluez(force_codec=True)
+                    self.state["error"] = None
+            if unsupported:
+                self._notify_subscribers()
+                return self._snapshot_state()
+            self._close_socket_safely(sock_to_close)
+            self.refresh_bluez(force_codec=True)
             return self._snapshot_state()
 
         if cmd in ("connect", "disconnect"):
             want_connect = cmd == "connect"
-            self.refresh_bluez(force_codec=False, min_interval=1.0)
+            req_mac = str(req.get("mac") or "").strip().upper()
+            self.refresh_bluez(force_codec=False, min_interval=0.0 if req_mac else 1.0)
+            err_return = False
+            sock_to_close: socket.socket | None = None
             with self._lock:
-                mac = str(req.get("mac") or self.state.get("mac") or "").strip().upper()
+                mac = req_mac or str(self.state.get("mac") or "").strip().upper()
                 usb_only = bool(self.state.get("usb_connected")) and not bool(self.state.get("bluetooth_connected"))
                 if not want_connect and usb_only:
                     self.state["connecting"] = False
                     self.state["error"] = "Connected via USB-C cable — unplug cable to disconnect"
-                    self._notify_subscribers()
-                    return self._snapshot_state()
-                if not mac:
+                    err_return = True
+                elif not mac:
                     self.state["connecting"] = False
                     self.state["error"] = "No REDMI Headphones Neo MAC configured"
-                    self._notify_subscribers()
-                    return self._snapshot_state()
-                self.state["connecting"] = True
-                self.state["error"] = None
+                    err_return = True
+                elif (
+                    not _MAC_RE.match(mac)
+                    or not self._is_supported_mac_locked(mac)
+                    or (req_mac and self._has_bluez_snapshot and req_mac not in self._supported_macs)
+                ):
+                    self.state["connecting"] = False
+                    self.state["error"] = "Unsupported Bluetooth device — select a REDMI Headphones Neo headset"
+                    err_return = True
+                else:
+                    if want_connect and self.state.get("mac") != mac:
+                        sock_to_close = self._detach_rfcomm_locked()
+                        self._last_rfcomm_attempt = 0.0
+                        self._reset_headset_telemetry_locked()
+                        self.state["mac"] = mac
+                    self.state["connecting"] = True
+                    self.state["error"] = None
+            self._close_socket_safely(sock_to_close)
+            if err_return:
+                self._notify_subscribers()
+                return self._snapshot_state()
             self._notify_subscribers()
 
             ok = False
             err: str | None = None
             try:
-                if not want_connect:
+                if not want_connect and (self._rfcomm_mac == mac or self.state.get("mac") == mac):
                     self._close_rfcomm()
                 ok, err = bluez_connect_device(mac, want_connect)
                 time.sleep(0.35)
@@ -1978,8 +2282,6 @@ class RedmiNeoDaemon:
             def _mutate_eq_reset() -> list[tuple[bytes, float]]:
                 is_custom = self.state.get("eq") == "custom"
                 self.state["eq_bands"] = bands
-                if self._rfcomm_is_fastpair:
-                    return []
                 if is_custom:
                     return [
                         (protocol.build_eq_reset(self._mark_write_seq()), 0.03),
@@ -2010,8 +2312,6 @@ class RedmiNeoDaemon:
 
             def _mutate_find() -> list[tuple[bytes, float]]:
                 self.state["finding"] = enabled
-                if self._rfcomm_is_fastpair:
-                    return [(protocol.build_fastpair_ring(enabled), 0.0)]
                 return [(protocol.build_set_find_device(self._mark_write_seq(), enabled), 0.0)]
 
             return self._execute_rcsp_write(_mutate_find, persist=False)
