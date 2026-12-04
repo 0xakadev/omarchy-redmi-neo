@@ -22,6 +22,7 @@ if __name__ == "__main__" and not hasattr(socket, "AF_BLUETOOTH") and os.path.ex
 
 import concurrent.futures
 import ctypes
+from dataclasses import dataclass
 import fcntl
 import json
 import re
@@ -805,6 +806,21 @@ DEFAULT_GESTURES = {
 }
 
 _MAC_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$")
+_KEEP_PENDING_TRANS = object()
+
+
+@dataclass(slots=True, frozen=True)
+class _AdmissionTicket:
+    mac: str
+    epoch: int
+    sock: socket.socket | None
+
+
+@dataclass(slots=True, frozen=True)
+class _BoundSession:
+    sock: socket.socket
+    mac: str
+    epoch: int
 
 
 _ACTIVE_SUB = threading.local()
@@ -838,6 +854,7 @@ class RedmiNeoDaemon:
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._persist_lock = threading.Lock()
         self._sub_lock = threading.Lock()
         self._subscribers: set[_ClientSubscriber] = set()
         self._last_broadcast_line = b""
@@ -863,12 +880,13 @@ class RedmiNeoDaemon:
         # Monotonic time of the latest user write *intent* (set before the optimistic state
         # update). Any read whose request left before this instant carries pre-write data.
         self._last_write_ts = 0.0
-        # seq -> monotonic send time of every outstanding read request on the RCSP session.
-        self._pending_reads: dict[int, float] = {}
+        # (epoch, seq) -> monotonic send time of every outstanding read request on the RCSP session.
+        self._pending_reads: dict[tuple[int, int], float] = {}
         # Deferred CFG_TRANS_MODE (0x23) write when transitioning into Transparency from Off/ANC
         # (firmware ignores 0x23 until the ~0.85s OP_ANC Transparency transition completes).
         self._pending_trans_apply: str | None = None
         self._pending_trans_due = 0.0
+        self._pending_trans_session: _BoundSession | None = None
         # MAC -> RFCOMM channels resolved via SDP (avoids 3 SDP round-trips per reconnect).
         self._channel_cache: dict[str, list[int]] = {}
         self._last_adaptive_check = 0.0
@@ -976,15 +994,42 @@ class RedmiNeoDaemon:
     def _is_rcsp_session_ready_locked(
         self,
         sock: socket.socket | None = None,
+        mac: str | None = None,
         epoch: int | None = None,
     ) -> bool:
         if self._rfcomm_sock is None or not self._rfcomm_authenticated or not self._rfcomm_mac:
             return False
         if sock is not None and self._rfcomm_sock is not sock:
             return False
-        if epoch is not None and self._rfcomm_epoch != epoch:
+        if mac is not None and self._rfcomm_mac != mac:
+            return False
+        if epoch is not None and (self._rfcomm_epoch != epoch or self._session_epoch != epoch):
             return False
         return self._is_selected_supported_mac_locked(self._rfcomm_mac)
+
+    def _admit_operation(self) -> _AdmissionTicket:
+        """Captures the currently selected headset and session epoch at operation admission."""
+        with self._lock:
+            mac = str(self.state.get("mac") or "").strip().upper()
+            epoch = self._session_epoch
+            sock = (
+                self._rfcomm_sock
+                if (
+                    self._rfcomm_sock is not None
+                    and self._rfcomm_mac == mac
+                    and self._rfcomm_epoch == epoch
+                )
+                else None
+            )
+            return _AdmissionTicket(mac=mac, epoch=epoch, sock=sock)
+
+    def _is_ticket_valid_locked(self, ticket: _AdmissionTicket) -> bool:
+        return (
+            bool(ticket.mac)
+            and self._session_epoch == ticket.epoch
+            and self._is_selected_supported_mac_locked(ticket.mac)
+            and (ticket.sock is None or self._rfcomm_sock is ticket.sock)
+        )
 
     def _reset_headset_telemetry_locked(self) -> None:
         self.state["firmware"] = None
@@ -997,6 +1042,24 @@ class RedmiNeoDaemon:
         self.state["codec"] = None
         self.state["profile"] = None
         self.state["finding"] = False
+
+    def _reset_headset_state_on_switch_locked(self) -> None:
+        self._reset_headset_telemetry_locked()
+        self.state["anc"] = "off"
+        self.state["anc_level"] = "balanced"
+        self.state["trans_level"] = "regular"
+        self.state["adaptive_anc"] = False
+        self.state["eq"] = "balanced"
+        self.state["eq_bands"] = [0] * 10
+        self.state["multipoint"] = False
+        self.state["game_mode"] = False
+        self.state["auto_answer"] = False
+        self.state["ear_detection"] = False
+        self.state["gestures"] = dict(DEFAULT_GESTURES)
+        self.state["anc_cycle"] = "all"
+        self._bt_anc_cache = ("off", "balanced", False)
+        self._bt_eq_cache = ("balanced", [0] * 10)
+        self._bt_battery_cache = None
 
     def _start_rfcomm_connect_locked(self, mac: str, now: float | None = None) -> None:
         if self._rfcomm_sock is not None or self._connecting_mac == mac:
@@ -1019,46 +1082,53 @@ class RedmiNeoDaemon:
             self._seq = (self._seq + 1) & 0xFF
             return val
 
-    def _persist_state(self) -> None:
-        with self._lock:
-            usb_only = bool(self.state.get("usb_connected")) and not bool(self.state.get("bluetooth_connected"))
-            for key in (
-                "mac",
-                "name",
-                "vid",
-                "pid",
-                "firmware",
-                "anc",
-                "anc_level",
-                "trans_level",
-                "adaptive_anc",
-                "eq",
-                "eq_bands",
-                "multipoint",
-                "game_mode",
-                "auto_answer",
-                "ear_detection",
-                "gestures",
-                "anc_cycle",
-                "battery_source",
-            ):
-                if usb_only and key in ("anc", "anc_level", "adaptive_anc", "eq", "eq_bands"):
-                    continue
-                if self.state.get(key) is not None:
-                    self._cfg[key] = self.state[key]
-            if usb_only:
-                self._cfg["anc"], self._cfg["anc_level"], self._cfg["adaptive_anc"] = self._bt_anc_cache
-                self._cfg["eq"], self._cfg["eq_bands"] = self._bt_eq_cache[0], list(self._bt_eq_cache[1])
-            if self.state.get("battery") is not None:
-                self._cfg["last_battery"] = self.state["battery"]
-                self._cfg["last_charging"] = bool(self.state.get("charging", False))
-            serialized = json.dumps(self._cfg, sort_keys=True)
-            if serialized == self._last_saved_cfg:
-                # Unchanged: skip the temp-file + fsync that used to run on every poll/packet.
-                return
-            self._last_saved_cfg = serialized
-            cfg_copy = dict(self._cfg)
-        save_config(cfg_copy)
+    def _persist_state(self, expected_session: _BoundSession | None = None) -> None:
+        with self._persist_lock:
+            with self._lock:
+                if expected_session is not None and not self._is_rcsp_session_ready_locked(
+                    sock=expected_session.sock,
+                    mac=expected_session.mac,
+                    epoch=expected_session.epoch,
+                ):
+                    return
+                usb_only = bool(self.state.get("usb_connected")) and not bool(self.state.get("bluetooth_connected"))
+                for key in (
+                    "mac",
+                    "name",
+                    "vid",
+                    "pid",
+                    "firmware",
+                    "anc",
+                    "anc_level",
+                    "trans_level",
+                    "adaptive_anc",
+                    "eq",
+                    "eq_bands",
+                    "multipoint",
+                    "game_mode",
+                    "auto_answer",
+                    "ear_detection",
+                    "gestures",
+                    "anc_cycle",
+                    "battery_source",
+                ):
+                    if usb_only and key in ("anc", "anc_level", "adaptive_anc", "eq", "eq_bands"):
+                        continue
+                    if self.state.get(key) is not None:
+                        self._cfg[key] = self.state[key]
+                if usb_only:
+                    self._cfg["anc"], self._cfg["anc_level"], self._cfg["adaptive_anc"] = self._bt_anc_cache
+                    self._cfg["eq"], self._cfg["eq_bands"] = self._bt_eq_cache[0], list(self._bt_eq_cache[1])
+                if self.state.get("battery") is not None:
+                    self._cfg["last_battery"] = self.state["battery"]
+                    self._cfg["last_charging"] = bool(self.state.get("charging", False))
+                serialized = json.dumps(self._cfg, sort_keys=True)
+                if serialized == self._last_saved_cfg:
+                    # Unchanged: skip the temp-file + fsync that used to run on every poll/packet.
+                    return
+                self._last_saved_cfg = serialized
+                cfg_copy = dict(self._cfg)
+            save_config(cfg_copy)
 
     def _snapshot_state(self) -> dict[str, Any]:
         """Returns a thread-safe deep snapshot of `self.state` for JSON serialization."""
@@ -1305,7 +1375,7 @@ class RedmiNeoDaemon:
                     if preferred_mac and preferred_mac != mac:
                         sock_to_close = self._detach_rfcomm_locked()
                         self._last_rfcomm_attempt = 0.0
-                        self._reset_headset_telemetry_locked()
+                        self._reset_headset_state_on_switch_locked()
                     elif self._rfcomm_sock is not None and self._rfcomm_mac != mac:
                         sock_to_close = self._detach_rfcomm_locked()
                         self._last_rfcomm_attempt = 0.0
@@ -1433,6 +1503,7 @@ class RedmiNeoDaemon:
         self._rfcomm_authenticated = False
         self._pending_reads.clear()
         self._pending_trans_apply = None
+        self._pending_trans_session = None
         self.state["rcsp_connected"] = False
         return sock
 
@@ -1538,31 +1609,52 @@ class RedmiNeoDaemon:
                 if self._connecting_epoch == epoch:
                     self._connecting_mac = None
 
-    def _ensure_rcsp_ready(self, timeout: float = 1.5) -> bool:
-        """Ensures the RCSP RFCOMM session is connected, bound, and authenticated before sending commands."""
+    def _ensure_bound_session(
+        self,
+        ticket: _AdmissionTicket,
+        timeout: float = 1.5,
+    ) -> _BoundSession | None:
+        """Waits for and returns the authenticated session bound to `ticket`, or None if invalidated."""
         sock_to_close: socket.socket | None = None
         with self._lock:
-            if self._is_rcsp_session_ready_locked():
-                return True
-            mac = str(self.state.get("mac") or "").strip().upper()
-            if not self._is_selected_supported_mac_locked(mac):
-                return False
-            if self._rfcomm_sock is not None and self._rfcomm_mac != mac:
+            if not self._is_ticket_valid_locked(ticket):
+                return None
+            if self._is_rcsp_session_ready_locked(
+                sock=ticket.sock,
+                mac=ticket.mac,
+                epoch=ticket.epoch,
+            ):
+                assert self._rfcomm_sock is not None
+                return _BoundSession(sock=self._rfcomm_sock, mac=ticket.mac, epoch=ticket.epoch)
+            if self._rfcomm_sock is not None and self._rfcomm_mac != ticket.mac:
                 sock_to_close = self._detach_rfcomm_locked()
-            if self._rfcomm_sock is None and self._connecting_mac != mac:
-                self._start_rfcomm_connect_locked(mac)
+            if self._rfcomm_sock is None and self._connecting_mac != ticket.mac and self._session_epoch == ticket.epoch:
+                self._start_rfcomm_connect_locked(ticket.mac)
         self._close_socket_safely(sock_to_close)
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
-                if self._is_rcsp_session_ready_locked():
-                    return True
-                if not self._is_selected_supported_mac_locked(mac):
-                    return False
+                if not self._is_ticket_valid_locked(ticket):
+                    return None
+                if self._is_rcsp_session_ready_locked(
+                    sock=ticket.sock,
+                    mac=ticket.mac,
+                    epoch=ticket.epoch,
+                ):
+                    assert self._rfcomm_sock is not None
+                    return _BoundSession(sock=self._rfcomm_sock, mac=ticket.mac, epoch=ticket.epoch)
             time.sleep(0.05)
+
         with self._lock:
-            return self._is_rcsp_session_ready_locked()
+            if self._is_ticket_valid_locked(ticket) and self._is_rcsp_session_ready_locked(
+                sock=ticket.sock,
+                mac=ticket.mac,
+                epoch=ticket.epoch,
+            ):
+                assert self._rfcomm_sock is not None
+                return _BoundSession(sock=self._rfcomm_sock, mac=ticket.mac, epoch=ticket.epoch)
+            return None
 
     def _set_rcsp_unavailable_error_locked(self, anc_action: bool = False) -> None:
         if self.state.get("usb_connected") and not self.state.get("bluetooth_connected"):
@@ -1574,15 +1666,6 @@ class RedmiNeoDaemon:
             self.state["error"] = "Bluetooth RCSP session not ready yet — please retry"
         else:
             self.state["error"] = "Connect headphones via Bluetooth to change hardware settings"
-
-    def _require_rcsp_for_write(self, anc_action: bool = False) -> bool:
-        """Verifies RCSP availability before modifying device settings, setting an honest error otherwise."""
-        if self._ensure_rcsp_ready():
-            return True
-        with self._lock:
-            self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
-        self._notify_subscribers()
-        return False
 
     def _send_auth_frame(self, sock: socket.socket, mac: str, epoch: int, data: bytes) -> bool:
         """Sends a SAFER+ authentication frame on `sock` while still bound to `(mac, epoch)`."""
@@ -1604,21 +1687,23 @@ class RedmiNeoDaemon:
                 self._notify_subscribers()
             return False
 
-    def _send_raw(self, data: bytes) -> bool:
+    def _send_bound(self, session: _BoundSession, data: bytes) -> bool:
+        """Sends `data` directly on `session.sock` iff `session` is still the active authenticated session."""
         with self._lock:
-            if not self._is_rcsp_session_ready_locked():
+            if not self._is_rcsp_session_ready_locked(
+                sock=session.sock,
+                mac=session.mac,
+                epoch=session.epoch,
+            ):
                 return False
-            sock = self._rfcomm_sock
-        if sock is None:
-            return False
         try:
-            sock.sendall(data)
+            session.sock.sendall(data)
             return True
         except OSError:
             with self._lock:
                 sock_to_close = (
                     self._detach_rfcomm_locked(bump_epoch=False)
-                    if self._rfcomm_sock is sock
+                    if self._rfcomm_sock is session.sock
                     else None
                 )
             self._close_socket_safely(sock_to_close)
@@ -1626,37 +1711,40 @@ class RedmiNeoDaemon:
                 self._notify_subscribers()
             return False
 
-    def _send_read(self, build: Any, *args: Any) -> bool:
-        """Sends a read request and records its send time so its answer can be aged later."""
+    def _send_read(self, session: _BoundSession, build: Any, *args: Any) -> bool:
+        """Sends a read request bound to `session` and records its send time."""
         with self._lock:
-            if not self._rfcomm_authenticated:
-                return False
-            if self._rfcomm_mac is not None and not self._is_selected_supported_mac_locked(self._rfcomm_mac):
+            if not self._is_rcsp_session_ready_locked(
+                sock=session.sock,
+                mac=session.mac,
+                epoch=session.epoch,
+            ):
                 return False
             seq = self._next_seq()
             now = time.monotonic()
             # A seq slot is reused every 256 frames; drop anything older than 10 s so the
             # table stays bounded and a recycled seq can never inherit an ancient timestamp.
             if len(self._pending_reads) >= 32:
-                for old_seq in [s for s, ts in self._pending_reads.items() if now - ts > 10.0]:
-                    del self._pending_reads[old_seq]
-            self._pending_reads[seq] = now
-        if not self._send_raw(build(seq, *args)):
+                for old_key in [k for k, ts in self._pending_reads.items() if now - ts > 10.0]:
+                    del self._pending_reads[old_key]
+            key = (session.epoch, seq)
+            self._pending_reads[key] = now
+        if not self._send_bound(session, build(seq, *args)):
             with self._lock:
-                self._pending_reads.pop(seq, None)
+                self._pending_reads.pop(key, None)
             return False
         return True
 
-    def _send_reads(self, requests: list[tuple[Any, ...]], gap: float) -> None:
+    def _send_reads(self, session: _BoundSession, requests: list[tuple[Any, ...]], gap: float) -> None:
         for req in requests:
-            if not self._send_read(*req):
+            if not self._send_read(session, *req):
                 break
             time.sleep(gap)
 
     # Live mode/level/adaptive state is polled fast; slower-moving settings (battery, EQ,
     # toggles, MFB) are refreshed on every Nth poll so changes from the phone app or the
     # headset's own buttons still show up in the panel in real time.
-    def _query_live_status(self, full: bool = False) -> None:
+    def _query_live_status(self, session: _BoundSession, full: bool = False) -> None:
         reqs: list[tuple[Any, ...]] = [
             (protocol.build_get_config, protocol.CFG_ADAPTIVE_ANC),
             (protocol.build_get_config, protocol.CFG_EFFECT_STRENGTH),
@@ -1673,13 +1761,14 @@ class RedmiNeoDaemon:
                 (protocol.build_get_config, protocol.CFG_GESTURES),
                 (protocol.build_get_config, protocol.CFG_ANC_CYCLE),
             ]
-        self._send_reads(reqs, gap=self.LIVE_POLL_GAP_SEC)
+        self._send_reads(session, reqs, gap=self.LIVE_POLL_GAP_SEC)
 
-    def _query_initial_device_state(self) -> None:
+    def _query_initial_device_state(self, session: _BoundSession) -> None:
         """Sends initial RCSP queries after connecting/authenticating."""
         # NOTE: DEV_INFO_BIT_ANC is deliberately not queried: on this headset it is a
         # constant capability flag, not the live mode (see protocol.parse_device_info_tlvs).
         self._send_reads(
+            session,
             [
                 (protocol.build_get_device_info_mask, protocol.DEV_INFO_BIT_BATTERY),
                 (protocol.build_get_device_info_mask, protocol.DEV_INFO_BIT_FIRMWARE),
@@ -1698,16 +1787,17 @@ class RedmiNeoDaemon:
             gap=0.025,
         )
 
-    def _apply_parsed_updates(self, updates: dict[str, Any], from_rcsp: bool = True) -> None:
+    def _apply_parsed_updates(self, updates: dict[str, Any], session: _BoundSession) -> None:
         if not updates:
             return
         with self._lock:
-            if from_rcsp:
-                if not self._rfcomm_authenticated:
-                    return
-                if self._rfcomm_mac is not None and not self._is_selected_supported_mac_locked(self._rfcomm_mac):
-                    return
-                self.state["rcsp_connected"] = True
+            if not self._is_rcsp_session_ready_locked(
+                sock=session.sock,
+                mac=session.mac,
+                epoch=session.epoch,
+            ):
+                return
+            self.state["rcsp_connected"] = True
             for k, v in updates.items():
                 if k == "gestures" and isinstance(v, dict):
                     merged = dict(self.state.get("gestures") or DEFAULT_GESTURES)
@@ -1715,13 +1805,13 @@ class RedmiNeoDaemon:
                     self.state["gestures"] = merged
                 elif v is not None:
                     self.state[k] = v
-            if from_rcsp and "battery" in updates and updates["battery"] is not None:
+            if "battery" in updates and updates["battery"] is not None:
                 self.state["battery_source"] = "rcsp"
-        self._persist_state()
+        self._persist_state(expected_session=session)
         self._notify_subscribers()
 
     def _begin_write(self) -> None:
-        """Marks a user write intent *before* the optimistic state update is applied."""
+        """Marks a user write intent *before* the command frames are sent."""
         with self._lock:
             self._last_write_ts = time.monotonic()
 
@@ -1735,109 +1825,104 @@ class RedmiNeoDaemon:
         with self._lock:
             return (time.monotonic() - self._last_write_ts) >= self.DSP_SETTLE_SEC
 
-    def _is_stale_response(self, pkt: protocol.RcspPacket) -> bool:
+    def _is_stale_response(self, pkt: protocol.RcspPacket, session: _BoundSession) -> bool:
         """True if `pkt` answers a read that was sent before the latest user write."""
         if pkt.seq is None:
             return False
         with self._lock:
-            sent_ts = self._pending_reads.pop(pkt.seq, None)
+            sent_ts = self._pending_reads.pop((session.epoch, pkt.seq), None)
             if sent_ts is None:
                 # Not one of our reads (e.g. the ACK of a SET): nothing to age.
                 return False
             return sent_ts < self._last_write_ts
 
-    def _maybe_query_adaptive_anc(self) -> None:
+    def _maybe_query_adaptive_anc(self, session: _BoundSession) -> None:
         """Rate-limited check of CFG_ADAPTIVE_ANC (0x25) after an unsolicited ANC level push."""
         now = time.monotonic()
         with self._lock:
-            if not self._rfcomm_authenticated or not self.state.get("adaptive_anc"):
+            if not self._is_rcsp_session_ready_locked(
+                sock=session.sock,
+                mac=session.mac,
+                epoch=session.epoch,
+            ):
+                return
+            if not self.state.get("adaptive_anc"):
                 return
             if (now - self._last_adaptive_check) < 0.5:
                 return
             self._last_adaptive_check = now
-        self._send_read(protocol.build_get_config, protocol.CFG_ADAPTIVE_ANC)
+        self._send_read(session, protocol.build_get_config, protocol.CFG_ADAPTIVE_ANC)
 
     def _handle_rcsp_packet(
         self,
         pkt: protocol.RcspPacket,
         auth: protocol.CommandAuthSession,
-        sock: socket.socket | None = None,
-        mac: str | None = None,
-        epoch: int | None = None,
+        session: _BoundSession,
     ) -> None:
         # 1. Handle SAFER+ mutual authentication packets (0x50 / 0x51)
         if pkt.opcode in (protocol.OP_AUTH_CHALLENGE, protocol.OP_AUTH_CONFIRM):
-            if sock is not None:
-                with self._lock:
-                    if mac is None or epoch is None or not self._is_session_bound_locked(sock, mac, epoch):
-                        return
+            with self._lock:
+                if not self._is_session_bound_locked(session.sock, session.mac, session.epoch):
+                    return
             replies = auth.feed_packet(pkt)
             if auth.failed_reason is not None:
-                if sock is not None:
-                    with self._lock:
-                        sock_to_close = (
-                            self._detach_rfcomm_locked(bump_epoch=False)
-                            if self._rfcomm_sock is sock
-                            else None
-                        )
-                    self._close_socket_safely(sock_to_close)
-                    if sock_to_close is not None:
-                        self._notify_subscribers()
+                with self._lock:
+                    sock_to_close = (
+                        self._detach_rfcomm_locked(bump_epoch=False)
+                        if self._rfcomm_sock is session.sock
+                        else None
+                    )
+                self._close_socket_safely(sock_to_close)
+                if sock_to_close is not None:
+                    self._notify_subscribers()
                 return
             for rep in replies:
-                if sock is not None:
-                    assert mac is not None and epoch is not None
-                    if not self._send_auth_frame(sock, mac, epoch, rep):
-                        return
-                else:
-                    self._send_raw(rep)
+                if not self._send_auth_frame(session.sock, session.mac, session.epoch, rep):
+                    return
             became_auth = False
             if auth.authenticated and auth.peer_verified:
                 with self._lock:
-                    if sock is not None:
-                        if mac is None or epoch is None or not self._is_session_bound_locked(sock, mac, epoch):
-                            return
+                    if not self._is_session_bound_locked(session.sock, session.mac, session.epoch):
+                        return
                     if not self._rfcomm_authenticated:
                         self._rfcomm_authenticated = True
                         self.state["rcsp_connected"] = True
                         became_auth = True
             if became_auth:
-                self._query_initial_device_state()
+                self._query_initial_device_state(session)
                 self._notify_subscribers()
             return
 
         with self._lock:
-            if sock is not None:
-                authorized = (
-                    auth.authenticated
-                    and auth.peer_verified
-                    and mac is not None
-                    and epoch is not None
-                    and self._is_rcsp_session_ready_locked(sock=sock, epoch=epoch)
+            authorized = (
+                auth.authenticated
+                and auth.peer_verified
+                and self._is_rcsp_session_ready_locked(
+                    sock=session.sock,
+                    mac=session.mac,
+                    epoch=session.epoch,
                 )
-            else:
-                authorized = self._rfcomm_authenticated and (
-                    self._rfcomm_mac is None or self._is_selected_supported_mac_locked(self._rfcomm_mac)
-                )
+            )
         if not authorized:
             return
 
         # 2. Acknowledge device-initiated requests/notifications if required
         if pkt.expects_ack and pkt.seq is not None:
-            self._send_raw(protocol.build_response(pkt.opcode, pkt.seq))
+            if not self._send_bound(session, protocol.build_response(pkt.opcode, pkt.seq)):
+                return
 
         # Ignore read responses that were requested prior to the latest user write command
-        if pkt.is_response and self._is_stale_response(pkt):
+        if pkt.is_response and self._is_stale_response(pkt, session):
             return
 
         # 3. Parse payload by opcode
         if pkt.opcode == protocol.OP_GET_DEVICE_INFO and pkt.is_response:
             info = protocol.parse_device_info_tlvs(pkt.payload)
-            self._apply_parsed_updates(info, from_rcsp=True)
+            self._apply_parsed_updates(info, session)
 
         elif pkt.opcode == protocol.OP_GET_RUN_INFO and pkt.is_response:
             info = protocol.parse_run_info_tlvs(pkt.payload)
-            self._apply_parsed_updates(info, from_rcsp=True)
+            self._apply_parsed_updates(info, session)
 
         elif pkt.opcode == protocol.OP_REPORT_STATUS and pkt.is_request_or_notify:
             info = protocol.parse_report_status_tlvs(pkt.payload)
@@ -1845,9 +1930,9 @@ class RedmiNeoDaemon:
             if not settled:
                 for k in ("anc", "anc_level", "trans_level", "adaptive_anc"):
                     info.pop(k, None)
-            self._apply_parsed_updates(info, from_rcsp=True)
+            self._apply_parsed_updates(info, session)
             if settled and "anc_level" in info:
-                self._maybe_query_adaptive_anc()
+                self._maybe_query_adaptive_anc(session)
 
         elif pkt.opcode in (protocol.OP_GET_CONFIG, protocol.OP_NOTIFY_CONFIG):
             info = protocol.parse_config_records(pkt.payload)
@@ -1855,11 +1940,12 @@ class RedmiNeoDaemon:
             if pkt.is_request_or_notify and not settled:
                 for k in ("anc", "anc_level", "trans_level", "adaptive_anc"):
                     info.pop(k, None)
-            self._apply_parsed_updates(info, from_rcsp=True)
+            self._apply_parsed_updates(info, session)
             if pkt.is_request_or_notify and settled and "anc_level" in info and "adaptive_anc" not in info:
-                self._maybe_query_adaptive_anc()
+                self._maybe_query_adaptive_anc(session)
 
     def _run_rcsp_session(self, sock: socket.socket, mac: str, epoch: int) -> None:
+        session = _BoundSession(sock=sock, mac=mac, epoch=epoch)
         parser = protocol.RcspStreamParser()
         with self._lock:
             if not self._is_session_bound_locked(sock, mac, epoch):
@@ -1890,7 +1976,7 @@ class RedmiNeoDaemon:
                             still_bound = self._is_session_bound_locked(sock, mac, epoch)
                         if not still_bound or auth.failed_reason is not None:
                             break
-                        self._handle_rcsp_packet(pkt, auth, sock=sock, mac=mac, epoch=epoch)
+                        self._handle_rcsp_packet(pkt, auth, session)
                 except socket.timeout:
                     pass
                 except OSError:
@@ -1904,14 +1990,23 @@ class RedmiNeoDaemon:
                 with self._lock:
                     if not self._is_session_bound_locked(sock, mac, epoch):
                         break
-                    is_auth = self._is_rcsp_session_ready_locked(sock=sock, epoch=epoch)
+                    is_auth = self._is_rcsp_session_ready_locked(sock=sock, mac=mac, epoch=epoch)
                     last_write_ts = self._last_write_ts
-                    if is_auth and self._pending_trans_apply is not None and now >= self._pending_trans_due:
+                    if (
+                        is_auth
+                        and self._pending_trans_apply is not None
+                        and self._pending_trans_session == session
+                        and now >= self._pending_trans_due
+                    ):
                         if self.state.get("anc") == "transparency":
                             deferred_trans = self._pending_trans_apply
                         self._pending_trans_apply = None
+                        self._pending_trans_session = None
                 if deferred_trans is not None and is_auth:
-                    if self._send_raw(protocol.build_set_trans_level(self._mark_write_seq(), deferred_trans)):
+                    if self._send_bound(
+                        session,
+                        protocol.build_set_trans_level(self._mark_write_seq(), deferred_trans),
+                    ):
                         self._touch_write_ts()
                         now = time.monotonic()
                         with self._lock:
@@ -1924,7 +2019,7 @@ class RedmiNeoDaemon:
                     if (now - last_live_poll >= self.LIVE_POLL_INTERVAL_SEC) and (now - last_write_ts >= self.POLL_QUIET_AFTER_WRITE_SEC):
                         last_live_poll = now
                         poll_tick += 1
-                        self._query_live_status(full=(poll_tick % 4 == 0))
+                        self._query_live_status(session, full=(poll_tick % 4 == 0))
         finally:
             with self._lock:
                 sock_to_close = (
@@ -1942,88 +2037,107 @@ class RedmiNeoDaemon:
         with self._lock:
             self._last_write_ts = time.monotonic()
 
-    _WRITABLE_SETTINGS_KEYS = (
-        "anc",
-        "anc_level",
-        "trans_level",
-        "adaptive_anc",
-        "eq",
-        "eq_bands",
-        "multipoint",
-        "game_mode",
-        "auto_answer",
-        "ear_detection",
-        "finding",
-        "gestures",
-        "anc_cycle",
-    )
+    def _abort_write_for_ticket(
+        self,
+        ticket: _AdmissionTicket,
+        *,
+        anc_action: bool = False,
+    ) -> dict[str, Any]:
+        switched = False
+        with self._lock:
+            cur_mac = str(self.state.get("mac") or "").strip().upper()
+            if cur_mac != ticket.mac or self._session_epoch != ticket.epoch:
+                switched = True
+            else:
+                self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
+        if switched:
+            snap = self._snapshot_state()
+            snap["error"] = "Selected headset changed before command completed — please retry"
+            return snap
+        self._notify_subscribers()
+        return self._snapshot_state()
 
     def _execute_rcsp_write(
         self,
-        mutate_locked: Callable[[], list[tuple[bytes, float]]],
+        plan_locked: Callable[[], tuple[dict[str, Any], list[tuple[bytes, float]], Any]],
         *,
+        ticket: _AdmissionTicket | None = None,
         anc_action: bool = False,
         persist: bool = True,
     ) -> dict[str, Any]:
-        """Serializes an RCSP hardware write, optimistic state update, persistence, and subscriber push."""
+        """Serializes an RCSP hardware write bound from admission through send and state commit."""
+        admitted = ticket if ticket is not None else self._admit_operation()
         with self._write_lock:
-            if not self._require_rcsp_for_write(anc_action=anc_action):
-                return self._snapshot_state()
+            session = self._ensure_bound_session(admitted)
+            if session is None:
+                return self._abort_write_for_ticket(admitted, anc_action=anc_action)
+
             with self._lock:
-                if not self._is_rcsp_session_ready_locked():
-                    self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
-                    ready_now = False
+                if not self._is_rcsp_session_ready_locked(
+                    sock=session.sock,
+                    mac=session.mac,
+                    epoch=session.epoch,
+                ):
+                    ready_to_plan = False
+                    staged_updates: dict[str, Any] = {}
+                    frames: list[tuple[bytes, float]] = []
+                    pending_trans: Any = _KEEP_PENDING_TRANS
                 else:
-                    ready_now = True
-                    target_sock = self._rfcomm_sock
-                    target_epoch = self._rfcomm_epoch
-                    prev_snap = self._snapshot_state()
-                    prev_pending_trans = (self._pending_trans_apply, self._pending_trans_due)
+                    ready_to_plan = True
                     self._begin_write()
-                    self.state["error"] = None
-                    frames = mutate_locked()
-            if not ready_now:
-                self._notify_subscribers()
-                return self._snapshot_state()
+                    staged_updates, frames, pending_trans = plan_locked()
+            if not ready_to_plan:
+                return self._abort_write_for_ticket(admitted, anc_action=anc_action)
 
             send_ok = True
             for idx, (frame, delay) in enumerate(frames):
-                with self._lock:
-                    still_ready = self._is_rcsp_session_ready_locked(
-                        sock=target_sock,
-                        epoch=target_epoch,
-                    )
-                if not still_ready or not self._send_raw(frame):
+                if not self._send_bound(session, frame):
                     send_ok = False
                     break
                 if delay > 0 and idx + 1 < len(frames):
                     time.sleep(delay)
 
             if not send_ok:
-                with self._lock:
-                    if self._session_epoch == target_epoch:
-                        for key in self._WRITABLE_SETTINGS_KEYS:
-                            val = prev_snap.get(key)
-                            if key == "eq_bands":
-                                self.state[key] = list(val or [0] * 10)
-                            elif key == "gestures":
-                                self.state[key] = dict(val or DEFAULT_GESTURES)
-                            else:
-                                self.state[key] = val
-                        self._pending_trans_apply, self._pending_trans_due = prev_pending_trans
-                        self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
-                self._notify_subscribers()
-                return self._snapshot_state()
+                return self._abort_write_for_ticket(admitted, anc_action=anc_action)
 
-            if frames:
-                self._touch_write_ts()
+            committed = False
+            with self._lock:
+                if self._is_rcsp_session_ready_locked(
+                    sock=session.sock,
+                    mac=session.mac,
+                    epoch=session.epoch,
+                ):
+                    for key, val in staged_updates.items():
+                        if key == "eq_bands":
+                            self.state[key] = list(val)
+                        elif key == "gestures":
+                            self.state[key] = dict(val)
+                        else:
+                            self.state[key] = val
+                    self.state["error"] = None
+                    if pending_trans is not _KEEP_PENDING_TRANS:
+                        if pending_trans is None:
+                            self._pending_trans_apply = None
+                            self._pending_trans_session = None
+                        else:
+                            self._pending_trans_apply = str(pending_trans)
+                            self._pending_trans_due = time.monotonic() + 0.9
+                            self._pending_trans_session = session
+                    if frames:
+                        self._last_write_ts = time.monotonic()
+                    committed = True
+
+            if not committed:
+                return self._abort_write_for_ticket(admitted, anc_action=anc_action)
+
             if persist:
-                self._persist_state()
+                self._persist_state(expected_session=session)
             self._notify_subscribers()
-        return self._snapshot_state()
+            return self._snapshot_state()
 
     def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or "state")
+        admitted = self._admit_operation()
 
         if cmd == "state":
             fresh = bool(req.get("fresh"))
@@ -2034,11 +2148,26 @@ class RedmiNeoDaemon:
             with self._lock:
                 self.state["error"] = None
             self.refresh_bluez(force_codec=True)
+            switched = False
+            quiet_elapsed = False
             with self._lock:
-                quiet_elapsed = (time.monotonic() - self._last_write_ts) >= self.POLL_QUIET_AFTER_WRITE_SEC
+                if (
+                    admitted.mac
+                    and self._is_supported_mac_locked(admitted.mac)
+                    and (self.state.get("mac") != admitted.mac or self._session_epoch != admitted.epoch)
+                ):
+                    switched = True
+                else:
+                    quiet_elapsed = (time.monotonic() - self._last_write_ts) >= self.POLL_QUIET_AFTER_WRITE_SEC
+            if switched:
+                snap = self._snapshot_state()
+                snap["error"] = "Selected headset changed before poll completed — please retry"
+                return snap
             if quiet_elapsed:
-                if self._ensure_rcsp_ready(timeout=1.2):
-                    self._query_initial_device_state()
+                poll_ticket = self._admit_operation()
+                session = self._ensure_bound_session(poll_ticket, timeout=1.2)
+                if session is not None:
+                    self._query_initial_device_state(session)
                     time.sleep(0.35)
             self._notify_subscribers()
             return self._snapshot_state()
@@ -2066,7 +2195,7 @@ class RedmiNeoDaemon:
                     if self.state.get("mac") != mac:
                         sock_to_close = self._detach_rfcomm_locked()
                         self._last_rfcomm_attempt = 0.0
-                        self._reset_headset_telemetry_locked()
+                        self._reset_headset_state_on_switch_locked()
                     self.state["mac"] = mac
                     self.state["error"] = None
             if unsupported:
@@ -2081,35 +2210,44 @@ class RedmiNeoDaemon:
             req_mac = str(req.get("mac") or "").strip().upper()
             self.refresh_bluez(force_codec=False, min_interval=0.0 if req_mac else 1.0)
             err_return = False
+            switched_abort = False
             sock_to_close: socket.socket | None = None
             with self._lock:
-                mac = req_mac or str(self.state.get("mac") or "").strip().upper()
-                usb_only = bool(self.state.get("usb_connected")) and not bool(self.state.get("bluetooth_connected"))
-                if not want_connect and usb_only:
-                    self.state["connecting"] = False
-                    self.state["error"] = "Connected via USB-C cable — unplug cable to disconnect"
-                    err_return = True
-                elif not mac:
-                    self.state["connecting"] = False
-                    self.state["error"] = "No REDMI Headphones Neo MAC configured"
-                    err_return = True
-                elif (
-                    not _MAC_RE.match(mac)
-                    or not self._is_supported_mac_locked(mac)
-                    or (req_mac and self._has_bluez_snapshot and req_mac not in self._supported_macs)
-                ):
-                    self.state["connecting"] = False
-                    self.state["error"] = "Unsupported Bluetooth device — select a REDMI Headphones Neo headset"
-                    err_return = True
+                cur_mac = str(self.state.get("mac") or "").strip().upper()
+                if not req_mac and admitted.mac and cur_mac != admitted.mac and self._is_supported_mac_locked(admitted.mac):
+                    switched_abort = True
                 else:
-                    if want_connect and self.state.get("mac") != mac:
-                        sock_to_close = self._detach_rfcomm_locked()
-                        self._last_rfcomm_attempt = 0.0
-                        self._reset_headset_telemetry_locked()
-                        self.state["mac"] = mac
-                    self.state["connecting"] = True
-                    self.state["error"] = None
+                    mac = req_mac or cur_mac
+                    usb_only = bool(self.state.get("usb_connected")) and not bool(self.state.get("bluetooth_connected"))
+                    if not want_connect and usb_only:
+                        self.state["connecting"] = False
+                        self.state["error"] = "Connected via USB-C cable — unplug cable to disconnect"
+                        err_return = True
+                    elif not mac:
+                        self.state["connecting"] = False
+                        self.state["error"] = "No REDMI Headphones Neo MAC configured"
+                        err_return = True
+                    elif (
+                        not _MAC_RE.match(mac)
+                        or not self._is_supported_mac_locked(mac)
+                        or (req_mac and self._has_bluez_snapshot and req_mac not in self._supported_macs)
+                    ):
+                        self.state["connecting"] = False
+                        self.state["error"] = "Unsupported Bluetooth device — select a REDMI Headphones Neo headset"
+                        err_return = True
+                    else:
+                        if want_connect and self.state.get("mac") != mac:
+                            sock_to_close = self._detach_rfcomm_locked()
+                            self._last_rfcomm_attempt = 0.0
+                            self._reset_headset_state_on_switch_locked()
+                            self.state["mac"] = mac
+                        self.state["connecting"] = True
+                        self.state["error"] = None
             self._close_socket_safely(sock_to_close)
+            if switched_abort:
+                snap = self._snapshot_state()
+                snap["error"] = "Selected headset changed before command completed — please retry"
+                return snap
             if err_return:
                 self._notify_subscribers()
                 return self._snapshot_state()
@@ -2118,43 +2256,45 @@ class RedmiNeoDaemon:
             ok = False
             err: str | None = None
             try:
-                if not want_connect and (self._rfcomm_mac == mac or self.state.get("mac") == mac):
-                    self._close_rfcomm()
+                if not want_connect:
+                    with self._lock:
+                        should_close = self._rfcomm_mac == mac or self.state.get("mac") == mac
+                    if should_close:
+                        self._close_rfcomm()
                 ok, err = bluez_connect_device(mac, want_connect)
                 time.sleep(0.35)
                 self.refresh_bluez(force_codec=True)
                 if want_connect and ok:
-                    self._ensure_rcsp_ready(timeout=1.5)
+                    post_ticket = self._admit_operation()
+                    if post_ticket.mac == mac:
+                        self._ensure_bound_session(post_ticket, timeout=1.5)
             finally:
                 with self._lock:
                     self.state["connecting"] = False
-                    if not ok and err:
+                    if self.state.get("mac") == mac and not ok and err:
                         self.state["error"] = err
                 self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "anc":
-            mode = str(req.get("mode") or "").lower()
-            if mode == "on":
-                mode = "anc"
-            elif mode == "cycle":
-                with self._lock:
-                    cur_mode = str(self.state.get("anc") or "off")
-                order = ("off", "anc", "transparency")
-                mode = order[(order.index(cur_mode) + 1) % len(order)] if cur_mode in order else "anc"
-            if mode in protocol.ANC_MODE_TO_BYTE:
-                def _mutate_anc() -> list[tuple[bytes, float]]:
+            raw_mode = str(req.get("mode") or "").lower()
+            if raw_mode == "on":
+                raw_mode = "anc"
+            if raw_mode == "cycle" or raw_mode in protocol.ANC_MODE_TO_BYTE:
+                def _plan_anc() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
+                    if raw_mode == "cycle":
+                        cur_mode = str(self.state.get("anc") or "off")
+                        order = ("off", "anc", "transparency")
+                        mode = order[(order.index(cur_mode) + 1) % len(order)] if cur_mode in order else "anc"
+                    else:
+                        mode = raw_mode
                     need_trans_defer = mode == "transparency" and self.state.get("anc") != "transparency"
-                    self.state["anc"] = mode
                     anc_lvl = str(self.state.get("anc_level") or "balanced")
                     trans_lvl = str(self.state.get("trans_level") or "regular")
                     adaptive = bool(self.state.get("adaptive_anc"))
-                    if mode == "transparency" and trans_lvl in protocol.TRANS_LEVEL_TO_BYTE:
-                        if need_trans_defer:
-                            self._pending_trans_apply = trans_lvl
-                            self._pending_trans_due = time.monotonic() + 0.9
-                    else:
-                        self._pending_trans_apply = None
+                    pending_trans: str | None = None
+                    if mode == "transparency" and trans_lvl in protocol.TRANS_LEVEL_TO_BYTE and need_trans_defer:
+                        pending_trans = trans_lvl
 
                     if mode == "anc":
                         eff_lvl = (
@@ -2162,77 +2302,75 @@ class RedmiNeoDaemon:
                             if adaptive
                             else (anc_lvl if anc_lvl in protocol.ANC_LEVEL_TO_BYTE else "balanced")
                         )
-                        return [
+                        frames = [
                             (protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.05),
                             (protocol.build_set_adaptive_anc(self._mark_write_seq(), adaptive), 0.03),
                             (protocol.build_set_anc_level(self._mark_write_seq(), eff_lvl), 0.0),
                         ]
-                    if (
+                    elif (
                         mode == "transparency"
                         and not need_trans_defer
                         and trans_lvl in protocol.TRANS_LEVEL_TO_BYTE
                     ):
-                        return [
+                        frames = [
                             (protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.05),
                             (protocol.build_set_trans_level(self._mark_write_seq(), trans_lvl), 0.0),
                         ]
-                    return [(protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.0)]
+                    else:
+                        frames = [(protocol.build_set_anc_mode(self._mark_write_seq(), mode), 0.0)]
+                    return {"anc": mode}, frames, pending_trans
 
-                return self._execute_rcsp_write(_mutate_anc, anc_action=True)
+                return self._execute_rcsp_write(_plan_anc, ticket=admitted, anc_action=True)
             return self._snapshot_state()
 
         if cmd == "anc-level":
             level = str(req.get("level") or "").lower()
             if level in protocol.ANC_LEVEL_TO_BYTE:
-                def _mutate_anc_level() -> list[tuple[bytes, float]]:
-                    self._pending_trans_apply = None
+                def _plan_anc_level() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                     need_anc_mode = self.state.get("anc") != "anc"
                     want_adaptive = level == "adaptive"
-                    self.state["anc"] = "anc"
+                    updates: dict[str, Any] = {"anc": "anc", "adaptive_anc": want_adaptive}
                     if not want_adaptive:
-                        self.state["anc_level"] = level
-                    self.state["adaptive_anc"] = want_adaptive
+                        updates["anc_level"] = level
                     frames: list[tuple[bytes, float]] = []
                     if need_anc_mode:
                         frames.append((protocol.build_set_anc_mode(self._mark_write_seq(), "anc"), 0.05))
                     frames.append((protocol.build_set_adaptive_anc(self._mark_write_seq(), want_adaptive), 0.03))
                     frames.append((protocol.build_set_anc_level(self._mark_write_seq(), level), 0.0))
-                    return frames
+                    return updates, frames, None
 
-                return self._execute_rcsp_write(_mutate_anc_level, anc_action=True)
+                return self._execute_rcsp_write(_plan_anc_level, ticket=admitted, anc_action=True)
             return self._snapshot_state()
 
         if cmd == "trans-level":
             level = str(req.get("level") or "").lower()
             if level in protocol.TRANS_LEVEL_TO_BYTE:
-                def _mutate_trans_level() -> list[tuple[bytes, float]]:
+                def _plan_trans_level() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                     need_trans_mode = self.state.get("anc") != "transparency"
-                    self.state["anc"] = "transparency"
-                    self.state["trans_level"] = level
+                    updates: dict[str, Any] = {"anc": "transparency", "trans_level": level}
                     if need_trans_mode:
-                        self._pending_trans_apply = level
-                        self._pending_trans_due = time.monotonic() + 0.9
-                        return [(protocol.build_set_anc_mode(self._mark_write_seq(), "transparency"), 0.0)]
-                    self._pending_trans_apply = None
-                    return [(protocol.build_set_trans_level(self._mark_write_seq(), level), 0.0)]
+                        return (
+                            updates,
+                            [(protocol.build_set_anc_mode(self._mark_write_seq(), "transparency"), 0.0)],
+                            level,
+                        )
+                    return updates, [(protocol.build_set_trans_level(self._mark_write_seq(), level), 0.0)], None
 
-                return self._execute_rcsp_write(_mutate_trans_level, anc_action=True)
+                return self._execute_rcsp_write(_plan_trans_level, ticket=admitted, anc_action=True)
             return self._snapshot_state()
 
         if cmd == "adaptive-anc":
             enabled = bool(req.get("enabled"))
 
-            def _mutate_adaptive_anc() -> list[tuple[bytes, float]]:
-                if enabled:
-                    self._pending_trans_apply = None
+            def _plan_adaptive_anc() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                 need_anc_mode = self.state.get("anc") != "anc"
+                updates: dict[str, Any] = {"adaptive_anc": enabled}
                 if need_anc_mode and enabled:
-                    self.state["anc"] = "anc"
-                self.state["adaptive_anc"] = enabled
+                    updates["anc"] = "anc"
                 lvl = str(self.state.get("anc_level") or "balanced")
                 if lvl not in ("light", "balanced", "deep"):
                     lvl = "balanced"
-                    self.state["anc_level"] = lvl
+                    updates["anc_level"] = lvl
                 frames: list[tuple[bytes, float]] = []
                 if need_anc_mode and enabled:
                     frames.append((protocol.build_set_anc_mode(self._mark_write_seq(), "anc"), 0.05))
@@ -2240,24 +2378,25 @@ class RedmiNeoDaemon:
                 frames.append(
                     (protocol.build_set_anc_level(self._mark_write_seq(), "adaptive" if enabled else lvl), 0.0)
                 )
-                return frames
+                return updates, frames, (None if enabled else _KEEP_PENDING_TRANS)
 
-            return self._execute_rcsp_write(_mutate_adaptive_anc, anc_action=True)
+            return self._execute_rcsp_write(_plan_adaptive_anc, ticket=admitted, anc_action=True)
 
         if cmd == "eq":
             preset = str(req.get("preset") or "").lower()
             if preset in protocol.EQ_PRESET_TO_BYTE:
-                def _mutate_eq() -> list[tuple[bytes, float]]:
-                    self.state["eq"] = preset
+                def _plan_eq() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                     bands = list(self.state.get("eq_bands") or [0] * 10)
                     if preset == "custom":
-                        return [
+                        frames = [
                             (protocol.build_set_eq_preset(self._mark_write_seq(), preset), 0.03),
                             (protocol.build_set_eq_curve(self._mark_write_seq(), bands), 0.0),
                         ]
-                    return [(protocol.build_set_eq_preset(self._mark_write_seq(), preset), 0.0)]
+                    else:
+                        frames = [(protocol.build_set_eq_preset(self._mark_write_seq(), preset), 0.0)]
+                    return {"eq": preset}, frames, _KEEP_PENDING_TRANS
 
-                return self._execute_rcsp_write(_mutate_eq)
+                return self._execute_rcsp_write(_plan_eq, ticket=admitted)
             return self._snapshot_state()
 
         if cmd == "eq-bands":
@@ -2265,31 +2404,31 @@ class RedmiNeoDaemon:
             if isinstance(raw_bands, list) and len(raw_bands) == 10:
                 bands = [max(protocol.EQ_GAIN_MIN, min(protocol.EQ_GAIN_MAX, int(round(float(x))))) for x in raw_bands]
 
-                def _mutate_eq_bands() -> list[tuple[bytes, float]]:
-                    self.state["eq_bands"] = bands
-                    self.state["eq"] = "custom"
-                    return [
+                def _plan_eq_bands() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
+                    frames = [
                         (protocol.build_set_eq_preset(self._mark_write_seq(), "custom"), 0.02),
                         (protocol.build_set_eq_curve(self._mark_write_seq(), bands), 0.0),
                     ]
+                    return {"eq_bands": bands, "eq": "custom"}, frames, _KEEP_PENDING_TRANS
 
-                return self._execute_rcsp_write(_mutate_eq_bands)
+                return self._execute_rcsp_write(_plan_eq_bands, ticket=admitted)
             return self._snapshot_state()
 
         if cmd == "eq-reset":
             bands = [0] * 10
 
-            def _mutate_eq_reset() -> list[tuple[bytes, float]]:
+            def _plan_eq_reset() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                 is_custom = self.state.get("eq") == "custom"
-                self.state["eq_bands"] = bands
                 if is_custom:
-                    return [
+                    frames = [
                         (protocol.build_eq_reset(self._mark_write_seq()), 0.03),
                         (protocol.build_set_eq_curve(self._mark_write_seq(), bands), 0.0),
                     ]
-                return [(protocol.build_eq_reset(self._mark_write_seq()), 0.0)]
+                else:
+                    frames = [(protocol.build_eq_reset(self._mark_write_seq()), 0.0)]
+                return {"eq_bands": bands}, frames, _KEEP_PENDING_TRANS
 
-            return self._execute_rcsp_write(_mutate_eq_reset)
+            return self._execute_rcsp_write(_plan_eq_reset, ticket=admitted)
 
         _BOOL_TOGGLE_BUILDERS: dict[str, tuple[str, Callable[[int, bool], bytes]]] = {
             "multipoint": ("multipoint", protocol.build_set_multipoint),
@@ -2301,42 +2440,54 @@ class RedmiNeoDaemon:
             state_key, builder = _BOOL_TOGGLE_BUILDERS[cmd]
             enabled = bool(req.get("enabled"))
 
-            def _mutate_toggle() -> list[tuple[bytes, float]]:
-                self.state[state_key] = enabled
-                return [(builder(self._mark_write_seq(), enabled), 0.0)]
+            def _plan_toggle() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
+                return (
+                    {state_key: enabled},
+                    [(builder(self._mark_write_seq(), enabled), 0.0)],
+                    _KEEP_PENDING_TRANS,
+                )
 
-            return self._execute_rcsp_write(_mutate_toggle)
+            return self._execute_rcsp_write(_plan_toggle, ticket=admitted)
 
         if cmd == "find":
             enabled = bool(req.get("enabled"))
 
-            def _mutate_find() -> list[tuple[bytes, float]]:
-                self.state["finding"] = enabled
-                return [(protocol.build_set_find_device(self._mark_write_seq(), enabled), 0.0)]
+            def _plan_find() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
+                return (
+                    {"finding": enabled},
+                    [(protocol.build_set_find_device(self._mark_write_seq(), enabled), 0.0)],
+                    _KEEP_PENDING_TRANS,
+                )
 
-            return self._execute_rcsp_write(_mutate_find, persist=False)
+            return self._execute_rcsp_write(_plan_find, ticket=admitted, persist=False)
 
         if cmd == "gesture":
             slot = str(req.get("slot") or "").lower()
             action = str(req.get("action") or "").lower()
             if slot in protocol.GESTURE_SLOT_TO_BYTE and action in protocol.GESTURE_ACTION_TO_BYTE:
-                def _mutate_gesture() -> list[tuple[bytes, float]]:
+                def _plan_gesture() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                     gestures = dict(self.state.get("gestures") or DEFAULT_GESTURES)
                     gestures[slot] = action
-                    self.state["gestures"] = gestures
-                    return [(protocol.build_set_gesture(self._mark_write_seq(), slot, action), 0.0)]
+                    return (
+                        {"gestures": gestures},
+                        [(protocol.build_set_gesture(self._mark_write_seq(), slot, action), 0.0)],
+                        _KEEP_PENDING_TRANS,
+                    )
 
-                return self._execute_rcsp_write(_mutate_gesture)
+                return self._execute_rcsp_write(_plan_gesture, ticket=admitted)
             return self._snapshot_state()
 
         if cmd == "anc-cycle":
             cycle_mode = str(req.get("mode") or "").lower()
             if cycle_mode in protocol.ANC_CYCLE_TO_BYTE:
-                def _mutate_anc_cycle() -> list[tuple[bytes, float]]:
-                    self.state["anc_cycle"] = cycle_mode
-                    return [(protocol.build_set_anc_cycle(self._mark_write_seq(), cycle_mode), 0.0)]
+                def _plan_anc_cycle() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
+                    return (
+                        {"anc_cycle": cycle_mode},
+                        [(protocol.build_set_anc_cycle(self._mark_write_seq(), cycle_mode), 0.0)],
+                        _KEEP_PENDING_TRANS,
+                    )
 
-                return self._execute_rcsp_write(_mutate_anc_cycle)
+                return self._execute_rcsp_write(_plan_anc_cycle, ticket=admitted)
             return self._snapshot_state()
 
         if cmd == "usb-volume":
@@ -2346,10 +2497,14 @@ class RedmiNeoDaemon:
                 pct = max(0, min(100, int(round(float(req["volume"])))))
                 proc = _run_cmd(["pactl", "set-sink-volume", str(sink), f"{pct}%"], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
+                    updated = False
                     with self._lock:
-                        self.state["usb_volume"] = pct
-                        self.state["error"] = None
-                    self._notify_subscribers()
+                        if self.state.get("usb_connected") and self.state.get("usb_sink_name") == sink:
+                            self.state["usb_volume"] = pct
+                            self.state["error"] = None
+                            updated = True
+                    if updated:
+                        self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "usb-mute":
@@ -2361,10 +2516,14 @@ class RedmiNeoDaemon:
                 arg = ("1" if bool(val) else "0") if val is not None else "toggle"
                 proc = _run_cmd(["pactl", "set-sink-mute", str(sink), arg], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
+                    updated = False
                     with self._lock:
-                        self.state["usb_muted"] = (not cur_muted) if val is None else bool(val)
-                        self.state["error"] = None
-                    self._notify_subscribers()
+                        if self.state.get("usb_connected") and self.state.get("usb_sink_name") == sink:
+                            self.state["usb_muted"] = (not cur_muted) if val is None else bool(val)
+                            self.state["error"] = None
+                            updated = True
+                    if updated:
+                        self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "usb-set-default":
@@ -2373,10 +2532,14 @@ class RedmiNeoDaemon:
             if sink:
                 proc = _run_cmd(["pactl", "set-default-sink", str(sink)], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
+                    updated = False
                     with self._lock:
-                        self.state["usb_default_audio"] = True
-                        self.state["error"] = None
-                    self._notify_subscribers()
+                        if self.state.get("usb_connected") and self.state.get("usb_sink_name") == sink:
+                            self.state["usb_default_audio"] = True
+                            self.state["error"] = None
+                            updated = True
+                    if updated:
+                        self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "quit":

@@ -38,6 +38,30 @@ def _load_redmid():
 redmid = _load_redmid()
 
 
+def _bind_mock_rcsp_session(daemon, mac: str = "A0:90:B5:F8:E2:A7"):
+    from unittest import mock
+
+    sent_frames: list[bytes] = []
+    fake_sock = mock.Mock()
+    fake_sock.sendall.side_effect = lambda data: sent_frames.append(data)
+    with daemon._lock:
+        epoch = daemon._session_epoch
+        daemon.state["mac"] = mac
+        daemon.state["bluetooth_connected"] = True
+        daemon.state["connected"] = True
+        daemon.state["rcsp_connected"] = True
+        daemon._rfcomm_sock = fake_sock
+        daemon._rfcomm_mac = mac
+        daemon._rfcomm_epoch = epoch
+        daemon._rfcomm_authenticated = True
+    auth = protocol.CommandAuthSession(daemon._next_seq)
+    auth.peer_verified = True
+    auth.peer_challenged = True
+    auth.authenticated = True
+    session = redmid._BoundSession(sock=fake_sock, mac=mac, epoch=epoch)
+    return session, auth, sent_frames, fake_sock
+
+
 class TestSaferPlusAndAuth(unittest.TestCase):
     def test_safer_plus_encryption_deterministic(self) -> None:
         challenge = bytes(range(16))
@@ -564,11 +588,10 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
             redmid, "save_config", return_value=None
         ):
             daemon = redmid.RedmiNeoDaemon()
-            auth = protocol.CommandAuthSession(daemon._next_seq)
-            daemon._rfcomm_authenticated = True
+            session, auth, _sent_frames, _fake_sock = _bind_mock_rcsp_session(daemon)
 
             # Simulate a background read sent BEFORE a user write
-            daemon._pending_reads[7] = 100.0
+            daemon._pending_reads[(session.epoch, 7)] = 100.0
             daemon._last_write_ts = 100.5
             daemon.state["anc"] = "off"
 
@@ -576,19 +599,19 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
                 protocol.build_response(protocol.OP_GET_CONFIG, 7, bytes.fromhex("04000b0100"))
             )
             assert stale_pkt is not None
-            daemon._handle_rcsp_packet(stale_pkt, auth)
+            daemon._handle_rcsp_packet(stale_pkt, auth, session)
             # Stale pre-write read must NOT revert "off" back to "anc"
             self.assertEqual(daemon.state["anc"], "off")
 
             # Simulate a read sent AFTER the user write across 256-seq wraparound
             now = redmid.time.monotonic()
             daemon._last_write_ts = now - 3.0
-            daemon._pending_reads[7] = now - 0.1
+            daemon._pending_reads[(session.epoch, 7)] = now - 0.1
             fresh_pkt = protocol.parse_frame(
                 protocol.build_response(protocol.OP_GET_CONFIG, 7, bytes.fromhex("04000b0200"))
             )
             assert fresh_pkt is not None
-            daemon._handle_rcsp_packet(fresh_pkt, auth)
+            daemon._handle_rcsp_packet(fresh_pkt, auth, session)
             self.assertEqual(daemon.state["anc"], "transparency")
 
             # During DSP_SETTLE_SEC right after a write, transitional ANC push notifications are ignored
@@ -604,7 +627,7 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
                 )
             )
             assert ntf_pkt is not None
-            daemon._handle_rcsp_packet(ntf_pkt, auth)
+            daemon._handle_rcsp_packet(ntf_pkt, auth, session)
             self.assertEqual(daemon.state["anc"], "off")
             self.assertEqual(daemon.state["battery"], 77)
 
@@ -615,17 +638,14 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
             redmid, "save_config", return_value=None
         ):
             daemon = redmid.RedmiNeoDaemon()
-            auth = protocol.CommandAuthSession(daemon._next_seq)
-            daemon._rfcomm_authenticated = True
-            sent_frames: list[bytes] = []
-            daemon._send_raw = lambda data: sent_frames.append(data) or True  # type: ignore[method-assign]
+            session, auth, sent_frames, _fake_sock = _bind_mock_rcsp_session(daemon)
 
             # 1. Headset reports CFG_ADAPTIVE_ANC (0x25) = 0x01
             adap_on_pkt = protocol.parse_frame(
                 protocol.build_response(protocol.OP_GET_CONFIG, daemon._next_seq(), bytes.fromhex("03002501"))
             )
             assert adap_on_pkt is not None
-            daemon._handle_rcsp_packet(adap_on_pkt, auth)
+            daemon._handle_rcsp_packet(adap_on_pkt, auth, session)
             self.assertTrue(daemon.state["adaptive_anc"])
 
             # 2. Headset adapts in real time and reports CFG_EFFECT_STRENGTH (0x0B) = 0x01 (light)
@@ -635,7 +655,7 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
                 protocol.build_response(protocol.OP_GET_CONFIG, daemon._next_seq(), bytes.fromhex("04000b0101"))
             )
             assert eff_light_pkt is not None
-            daemon._handle_rcsp_packet(eff_light_pkt, auth)
+            daemon._handle_rcsp_packet(eff_light_pkt, auth, session)
             self.assertTrue(daemon.state["adaptive_anc"])
             self.assertEqual(daemon.state["anc"], "anc")
             self.assertEqual(daemon.state["anc_level"], "light")
@@ -645,7 +665,7 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
                 protocol.build_request(protocol.OP_NOTIFY_CONFIG, 42, bytes.fromhex("04000b0102"), flags=0x80)
             )
             assert ntf_deep is not None
-            daemon._handle_rcsp_packet(ntf_deep, auth)
+            daemon._handle_rcsp_packet(ntf_deep, auth, session)
             self.assertTrue(daemon.state["adaptive_anc"])
             self.assertEqual(daemon.state["anc_level"], "deep")
             self.assertTrue(
@@ -662,7 +682,7 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
                 protocol.build_request(protocol.OP_REPORT_STATUS, 43, bytes.fromhex("03040100"), flags=0x80)
             )
             assert ntf_status is not None
-            daemon._handle_rcsp_packet(ntf_status, auth)
+            daemon._handle_rcsp_packet(ntf_status, auth, session)
             self.assertTrue(daemon.state["adaptive_anc"])
             self.assertEqual(daemon.state["anc_level"], "balanced")
 
@@ -671,12 +691,12 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
                 protocol.build_response(protocol.OP_GET_CONFIG, daemon._next_seq(), bytes.fromhex("03002500"))
             )
             assert adap_off_pkt is not None
-            daemon._handle_rcsp_packet(adap_off_pkt, auth)
+            daemon._handle_rcsp_packet(adap_off_pkt, auth, session)
             self.assertFalse(daemon.state["adaptive_anc"])
 
             # 5. _query_live_status includes CFG_ADAPTIVE_ANC (0x25)
             sent_frames.clear()
-            daemon._query_live_status(full=False)
+            daemon._query_live_status(session, full=False)
             op_cfg_ids = [
                 p.payload
                 for f in sent_frames
@@ -687,11 +707,6 @@ class TestDaemonStateSyncAndPipewireCodec(unittest.TestCase):
 
             # 6. Manual anc-level write always sends CFG_ADAPTIVE_ANC=0 even if cached adaptive_anc was False
             sent_frames.clear()
-            daemon._rfcomm_sock = mock.Mock()
-            daemon._rfcomm_mac = "A0:90:B5:F8:E2:A7"
-            daemon.state["mac"] = "A0:90:B5:F8:E2:A7"
-            daemon.state["bluetooth_connected"] = True
-            daemon.state["connected"] = True
             daemon.state["adaptive_anc"] = False
             daemon.handle_command({"cmd": "anc-level", "level": "deep"})
             set_payloads = [
@@ -994,7 +1009,12 @@ class TestIpcSubscribeAndBroadcast(unittest.TestCase):
                 self.assertTrue(reply_line["multipoint"])
 
                 # 3. Real-time push update from RCSP parser reaches subscriber immediately
-                daemon._apply_parsed_updates({"battery": 88}, from_rcsp=True)
+                bound_sess = redmid._BoundSession(
+                    sock=daemon._rfcomm_sock,
+                    mac="A0:90:B5:F8:E2:A7",
+                    epoch=daemon._rfcomm_epoch,
+                )
+                daemon._apply_parsed_updates({"battery": 88}, bound_sess)
                 push_line = json.loads(reader.readline())
                 self.assertEqual(push_line["battery"], 88)
                 self.assertNotIn("gen", push_line)
@@ -1034,11 +1054,9 @@ class TestLocaleAndQueryCompleteness(unittest.TestCase):
             redmid, "save_config", return_value=None
         ):
             daemon = redmid.RedmiNeoDaemon()
-            daemon._rfcomm_authenticated = True
-            sent_frames: list[bytes] = []
-            daemon._send_raw = lambda data: sent_frames.append(data) or True  # type: ignore[method-assign]
+            session, _auth, sent_frames, _fake_sock = _bind_mock_rcsp_session(daemon)
 
-            daemon._query_initial_device_state()
+            daemon._query_initial_device_state(session)
             init_cfg_ids = [
                 p.payload
                 for f in sent_frames
@@ -1047,7 +1065,7 @@ class TestLocaleAndQueryCompleteness(unittest.TestCase):
             self.assertIn(b"\x00\x03", init_cfg_ids)
 
             sent_frames.clear()
-            daemon._query_live_status(full=True)
+            daemon._query_live_status(session, full=True)
             live_cfg_ids = [
                 p.payload
                 for f in sent_frames
@@ -1268,7 +1286,12 @@ class TestSessionBindingAndAuthEnforcement(unittest.TestCase):
                 )
                 assert late_pkt is not None
                 daemon.state["anc"] = "off"
-                daemon._handle_rcsp_packet(late_pkt, auth, sock=sock_active_a, mac=mac_a, epoch=epoch_before_switch)
+                late_session = redmid._BoundSession(
+                    sock=sock_active_a,
+                    mac=mac_a,
+                    epoch=epoch_before_switch,
+                )
+                daemon._handle_rcsp_packet(late_pkt, auth, late_session)
                 self.assertEqual(daemon.state["anc"], "off")
             finally:
                 try:
@@ -1530,6 +1553,138 @@ class TestSessionBindingAndAuthEnforcement(unittest.TestCase):
                     daemon_sock.close()
                 except Exception:
                     pass
+
+    def test_queued_write_aborts_when_user_switches_to_another_authenticated_headset(self) -> None:
+        from unittest import mock
+
+        mac_a = "A0:90:B5:F8:E2:A7"
+        mac_b = "A0:90:B5:F8:E2:B8"
+        dev_a = self._bt_device(mac_a, "REDMI Neo A", connected=True, is_redmi_neo=True)
+        dev_b = self._bt_device(mac_b, "REDMI Neo B", connected=True, is_redmi_neo=True)
+
+        with mock.patch.object(redmid, "load_config", return_value={"mac": mac_a}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ), mock.patch.object(redmid, "query_usb_redmi_neo", return_value=None), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[dev_a, dev_b]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.refresh_bluez(force_codec=True)
+
+            send_started = threading.Event()
+            release_send = threading.Event()
+            sock_a = mock.Mock()
+
+            def _slow_send_a(_data: bytes) -> None:
+                send_started.set()
+                release_send.wait(timeout=2.0)
+
+            sock_a.sendall.side_effect = _slow_send_a
+            sock_b = mock.Mock()
+
+            with daemon._lock:
+                epoch_a = daemon._session_epoch
+                daemon._rfcomm_sock = sock_a
+                daemon._rfcomm_mac = mac_a
+                daemon._rfcomm_epoch = epoch_a
+                daemon._rfcomm_authenticated = True
+                daemon.state["rcsp_connected"] = True
+
+            res_holder: dict[str, dict[str, object]] = {}
+
+            def _write_first() -> None:
+                res_holder["first"] = daemon.handle_command({"cmd": "eq", "preset": "bass"})
+
+            def _write_queued() -> None:
+                res_holder["queued"] = daemon.handle_command({"cmd": "multipoint", "enabled": True})
+
+            t1 = threading.Thread(target=_write_first, daemon=True)
+            t1.start()
+            self.assertTrue(send_started.wait(timeout=2.0))
+
+            # Queued write is admitted while MAC A is selected, then blocks on _write_lock
+            t2 = threading.Thread(target=_write_queued, daemon=True)
+            t2.start()
+            redmid.time.sleep(0.05)
+
+            # User switches to MAC B and MAC B authenticates before t2 runs
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.handle_command({"cmd": "use", "mac": mac_b})
+            with daemon._lock:
+                epoch_b = daemon._session_epoch
+                daemon._rfcomm_sock = sock_b
+                daemon._rfcomm_mac = mac_b
+                daemon._rfcomm_epoch = epoch_b
+                daemon._rfcomm_authenticated = True
+                daemon.state["rcsp_connected"] = True
+                daemon.state["error"] = None
+
+            release_send.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+            sock_b.sendall.assert_not_called()
+            self.assertEqual(daemon.state["mac"], mac_b)
+            self.assertEqual(daemon.state["eq"], "balanced")
+            self.assertFalse(daemon.state["multipoint"])
+            self.assertIsNone(daemon.state["error"])
+            self.assertIn("Selected headset changed", str(res_holder["queued"].get("error") or ""))
+
+    def test_multi_frame_write_sends_only_on_bound_socket_and_drops_commit_on_mid_burst_switch(self) -> None:
+        from unittest import mock
+
+        mac_a = "A0:90:B5:F8:E2:A7"
+        mac_b = "A0:90:B5:F8:E2:B8"
+        dev_a = self._bt_device(mac_a, "REDMI Neo A", connected=True, is_redmi_neo=True)
+        dev_b = self._bt_device(mac_b, "REDMI Neo B", connected=True, is_redmi_neo=True)
+
+        with mock.patch.object(redmid, "load_config", return_value={"mac": mac_a}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ), mock.patch.object(redmid, "query_usb_redmi_neo", return_value=None), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[dev_a, dev_b]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.refresh_bluez(force_codec=True)
+
+            sock_a = mock.Mock()
+            sock_b = mock.Mock()
+
+            def _switch_during_first_frame(_data: bytes) -> None:
+                with daemon._lock:
+                    daemon._detach_rfcomm_locked()
+                    daemon._reset_headset_state_on_switch_locked()
+                    daemon.state["mac"] = mac_b
+                    daemon._rfcomm_sock = sock_b
+                    daemon._rfcomm_mac = mac_b
+                    daemon._rfcomm_epoch = daemon._session_epoch
+                    daemon._rfcomm_authenticated = True
+                    daemon.state["rcsp_connected"] = True
+                    daemon.state["error"] = None
+
+            sock_a.sendall.side_effect = _switch_during_first_frame
+
+            with daemon._lock:
+                epoch_a = daemon._session_epoch
+                daemon._rfcomm_sock = sock_a
+                daemon._rfcomm_mac = mac_a
+                daemon._rfcomm_epoch = epoch_a
+                daemon._rfcomm_authenticated = True
+                daemon.state["rcsp_connected"] = True
+
+            res = daemon.handle_command({"cmd": "anc", "mode": "anc"})
+
+            # Only frame 1 of the 3-frame ANC burst reached sock_a; sock_b received nothing and state stayed off
+            self.assertEqual(sock_a.sendall.call_count, 1)
+            sock_b.sendall.assert_not_called()
+            self.assertEqual(daemon.state["mac"], mac_b)
+            self.assertEqual(daemon.state["anc"], "off")
+            self.assertIsNone(daemon.state["error"])
+            self.assertIn("Selected headset changed", str(res.get("error") or ""))
 
 
 if __name__ == "__main__":
