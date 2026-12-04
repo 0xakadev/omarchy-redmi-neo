@@ -2,6 +2,13 @@
 """CLI & IPC client for Omarchy REDMI Headphones Neo plugin (`0xakadev.redmi-neo`).
 
 Usage:
+  redmictl [--device <MAC>] [--sink <SINK>] <command> ...
+
+Options:
+  --device <MAC>    Require daemon's active headset MAC to match <MAC>
+  --sink <SINK>     Require daemon's active USB audio sink to match <SINK>
+
+Commands:
   redmictl state
   redmictl poll
   redmictl connect [MAC]
@@ -34,6 +41,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -41,6 +49,8 @@ import time
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+_MAC_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$")
 
 
 def runtime_socket_path() -> Path:
@@ -156,66 +166,121 @@ def _parse_bool(val: str) -> bool:
     return val.strip().lower() in ("1", "true", "on", "yes", "enable", "enabled")
 
 
+def _parse_leading_options(argv: list[str]) -> tuple[str | None, str | None, list[str]]:
+    expected_mac: str | None = None
+    expected_sink: str | None = None
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx].strip()
+        low = tok.lower()
+        if low in ("--device", "--mac"):
+            if idx + 1 >= len(argv):
+                raise ValueError(f"Missing MAC address for '{tok}'")
+            mac_val = argv[idx + 1].strip().upper()
+            if not _MAC_RE.match(mac_val):
+                raise ValueError(f"Invalid Bluetooth MAC address: {mac_val}")
+            expected_mac = mac_val
+            idx += 2
+            continue
+        if low.startswith("--device=") or low.startswith("--mac="):
+            _, raw_val = tok.split("=", 1)
+            mac_val = raw_val.strip().upper()
+            if not _MAC_RE.match(mac_val):
+                raise ValueError(f"Invalid Bluetooth MAC address: {mac_val}")
+            expected_mac = mac_val
+            idx += 1
+            continue
+        if low == "--sink":
+            if idx + 1 >= len(argv) or not argv[idx + 1].strip():
+                raise ValueError("Missing sink name for '--sink'")
+            expected_sink = argv[idx + 1].strip()
+            idx += 2
+            continue
+        if low.startswith("--sink="):
+            _, raw_val = tok.split("=", 1)
+            sink_val = raw_val.strip()
+            if not sink_val:
+                raise ValueError("Missing sink name for '--sink='")
+            expected_sink = sink_val
+            idx += 1
+            continue
+        break
+    return expected_mac, expected_sink, argv[idx:]
+
+
 def build_command_from_argv(argv: list[str]) -> dict[str, Any]:
-    if not argv:
-        return {"cmd": "state"}
-    cmd = argv[0].strip().lower()
+    expected_mac, expected_sink, rest = _parse_leading_options(argv)
+
+    def _attach_identity(req: dict[str, Any]) -> dict[str, Any]:
+        if expected_mac is not None:
+            req["expected_mac"] = expected_mac
+            if req["cmd"] in ("connect", "disconnect"):
+                if "mac" in req and req["mac"] != expected_mac:
+                    raise ValueError("Conflicting MAC addresses specified")
+                req["mac"] = expected_mac
+        if expected_sink is not None:
+            req["expected_sink"] = expected_sink
+        return req
+
+    if not rest:
+        return _attach_identity({"cmd": "state"})
+    cmd = rest[0].strip().lower()
 
     if cmd in ("state", "poll", "scan", "eq-reset", "usb-set-default", "quit"):
-        return {"cmd": cmd}
+        return _attach_identity({"cmd": cmd})
 
     if cmd == "usb-volume":
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError("Missing volume percentage for 'usb-volume'")
         try:
-            vol = int(round(float(argv[1])))
+            vol = int(round(float(rest[1])))
         except ValueError as exc:
-            raise ValueError(f"Invalid USB volume '{argv[1]}': expected a number 0..100") from exc
-        return {"cmd": "usb-volume", "volume": vol}
+            raise ValueError(f"Invalid USB volume '{rest[1]}': expected a number 0..100") from exc
+        return _attach_identity({"cmd": "usb-volume", "volume": vol})
 
     if cmd == "usb-mute":
-        if len(argv) >= 2:
-            return {"cmd": "usb-mute", "muted": _parse_bool(argv[1])}
-        return {"cmd": "usb-mute"}
+        if len(rest) >= 2:
+            return _attach_identity({"cmd": "usb-mute", "muted": _parse_bool(rest[1])})
+        return _attach_identity({"cmd": "usb-mute"})
 
     if cmd in ("connect", "disconnect"):
         req: dict[str, Any] = {"cmd": cmd}
-        if len(argv) >= 2 and argv[1].strip():
-            req["mac"] = argv[1].strip().upper()
-        return req
+        if len(rest) >= 2 and rest[1].strip():
+            req["mac"] = rest[1].strip().upper()
+        return _attach_identity(req)
 
     if cmd == "use":
-        if len(argv) < 2 or not argv[1].strip():
+        if len(rest) < 2 or not rest[1].strip():
             raise ValueError("Missing MAC address for 'use'")
-        return {"cmd": "use", "mac": argv[1].strip().upper()}
+        return _attach_identity({"cmd": "use", "mac": rest[1].strip().upper()})
 
     if cmd == "anc":
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError("Missing mode for 'anc' (expected off|anc|transparency|cycle)")
-        mode = argv[1].strip().lower()
+        mode = rest[1].strip().lower()
         if mode == "on":
             mode = "anc"
-        return {"cmd": "anc", "mode": mode}
+        return _attach_identity({"cmd": "anc", "mode": mode})
 
     if cmd in ("anc-level", "trans-level"):
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError(f"Missing level for '{cmd}'")
-        return {"cmd": cmd, "level": argv[1].strip().lower()}
+        return _attach_identity({"cmd": cmd, "level": rest[1].strip().lower()})
 
     if cmd in ("adaptive-anc", "multipoint", "game-mode", "auto-answer", "ear-detection", "find"):
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError(f"Missing <on|off> value for '{cmd}'")
-        return {"cmd": cmd, "enabled": _parse_bool(argv[1])}
+        return _attach_identity({"cmd": cmd, "enabled": _parse_bool(rest[1])})
 
     if cmd == "eq":
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError("Missing preset for 'eq'")
-        return {"cmd": "eq", "preset": argv[1].strip().lower()}
+        return _attach_identity({"cmd": "eq", "preset": rest[1].strip().lower()})
 
     if cmd == "eq-bands":
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError("Missing band gains for 'eq-bands'")
-        raw_arg = " ".join(argv[1:]).replace(",", " ")
+        raw_arg = " ".join(rest[1:]).replace(",", " ")
         parts = [p for p in raw_arg.split() if p]
         if not parts:
             raise ValueError("Missing band gains for 'eq-bands'")
@@ -225,21 +290,21 @@ def build_command_from_argv(argv: list[str]) -> dict[str, Any]:
             raise ValueError("Invalid EQ band gain; expected numbers between -6 and 6") from exc
         while len(bands) < 10:
             bands.append(0)
-        return {"cmd": "eq-bands", "bands": bands}
+        return _attach_identity({"cmd": "eq-bands", "bands": bands})
 
     if cmd == "gesture":
-        if len(argv) < 3:
+        if len(rest) < 3:
             raise ValueError("Usage: redmictl gesture <single|double|triple|long> <action>")
-        return {
+        return _attach_identity({
             "cmd": "gesture",
-            "slot": argv[1].strip().lower(),
-            "action": argv[2].strip().lower(),
-        }
+            "slot": rest[1].strip().lower(),
+            "action": rest[2].strip().lower(),
+        })
 
     if cmd == "anc-cycle":
-        if len(argv) < 2:
+        if len(rest) < 2:
             raise ValueError("Missing mode for 'anc-cycle'")
-        return {"cmd": "anc-cycle", "mode": argv[1].strip().lower()}
+        return _attach_identity({"cmd": "anc-cycle", "mode": rest[1].strip().lower()})
 
     raise ValueError(f"Unknown command: {cmd}")
 
@@ -249,7 +314,15 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0].strip().lower() in ("-h", "--help", "help"):
         print((__doc__ or "").strip())
         return 0
-    if args and args[0].strip().lower() in ("watch", "subscribe"):
+    try:
+        _, _, rest = _parse_leading_options(args)
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, separators=(",", ":")))
+        return 2
+    if rest and rest[0].strip().lower() in ("-h", "--help", "help"):
+        print((__doc__ or "").strip())
+        return 0
+    if rest and rest[0].strip().lower() in ("watch", "subscribe"):
         return stream_watch()
     try:
         req = build_command_from_argv(args)

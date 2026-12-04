@@ -379,6 +379,21 @@ class TestUiSafetyAndQmlConventions(unittest.TestCase):
         self.assertIn("Socket {", panel_qml)
         self.assertIn("SplitParser {", panel_qml)
 
+    def test_panel_carries_displayed_device_identity_in_ipc_and_cli_fallback(self) -> None:
+        panel_qml = (ROOT_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("property string targetMac:", panel_qml)
+        self.assertIn("property string rawUsbSinkName:", panel_qml)
+        self.assertIn("payload.expected_mac = curMac", panel_qml)
+        self.assertIn("payload.expected_sink = curSink", panel_qml)
+        self.assertIn('prefixArgs.push("--device", curMac)', panel_qml)
+        self.assertIn('prefixArgs.push("--sink", curSink)', panel_qml)
+        self.assertIn("(a.expected_mac || \"\") !== (b.expected_mac || \"\")", panel_qml)
+        self.assertIn("(a.expected_sink || \"\") !== (b.expected_sink || \"\")", panel_qml)
+        self.assertIn("(a.expectedMac || \"\") !== (b.expectedMac || \"\")", panel_qml)
+        self.assertIn("(a.expectedSink || \"\") !== (b.expectedSink || \"\")", panel_qml)
+        self.assertIn("if (needsMac && curMac === \"\")", panel_qml)
+        self.assertIn("if (isUsb && curSink === \"\")", panel_qml)
+
     def test_i18n_catalogs_have_matching_keys(self) -> None:
         en = json.loads((ROOT_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
         ar = json.loads((ROOT_DIR / "i18n" / "ar.json").read_text(encoding="utf-8"))
@@ -1096,6 +1111,40 @@ class TestRedmictlCliValidation(unittest.TestCase):
             redmictl.build_command_from_argv(["eq-bands", "1,-2,3"]),
             {"cmd": "eq-bands", "bands": [1, -2, 3, 0, 0, 0, 0, 0, 0, 0]},
         )
+        self.assertEqual(
+            redmictl.build_command_from_argv(["--device", "a0:90:b5:f8:e2:a7", "anc", "anc"]),
+            {"cmd": "anc", "mode": "anc", "expected_mac": "A0:90:B5:F8:E2:A7"},
+        )
+        self.assertEqual(
+            redmictl.build_command_from_argv(["--device=a0:90:b5:f8:e2:a7", "disconnect"]),
+            {
+                "cmd": "disconnect",
+                "mac": "A0:90:B5:F8:E2:A7",
+                "expected_mac": "A0:90:B5:F8:E2:A7",
+            },
+        )
+        self.assertEqual(
+            redmictl.build_command_from_argv(["--device", "A0:90:B5:F8:E2:A7", "eq-bands", "-6,-3,0"]),
+            {
+                "cmd": "eq-bands",
+                "bands": [-6, -3, 0, 0, 0, 0, 0, 0, 0, 0],
+                "expected_mac": "A0:90:B5:F8:E2:A7",
+            },
+        )
+        self.assertEqual(
+            redmictl.build_command_from_argv(["--sink", "alsa_output.usb-Redmi-00.analog-stereo", "usb-volume", "55"]),
+            {
+                "cmd": "usb-volume",
+                "volume": 55,
+                "expected_sink": "alsa_output.usb-Redmi-00.analog-stereo",
+            },
+        )
+
+        bad_mac_buf = io.StringIO()
+        with redirect_stdout(bad_mac_buf):
+            rc_bad_mac = redmictl.main(["--device", "bad-mac", "anc", "anc"])
+        self.assertEqual(rc_bad_mac, 2)
+        self.assertIn("Invalid Bluetooth MAC", json.loads(bad_mac_buf.getvalue())["error"])
 
         err_buf = io.StringIO()
         with redirect_stdout(err_buf):
@@ -1685,6 +1734,126 @@ class TestSessionBindingAndAuthEnforcement(unittest.TestCase):
             self.assertEqual(daemon.state["anc"], "off")
             self.assertIsNone(daemon.state["error"])
             self.assertIn("Selected headset changed", str(res.get("error") or ""))
+
+    def test_rejects_mismatched_expected_device_at_admission_across_ipc_and_cli(self) -> None:
+        from unittest import mock
+
+        mac_a = "A0:90:B5:F8:E2:A7"
+        mac_b = "A0:90:B5:F8:E2:B8"
+        dev_a = self._bt_device(mac_a, "REDMI Neo A", connected=True, is_redmi_neo=True)
+        dev_b = self._bt_device(mac_b, "REDMI Neo B", connected=True, is_redmi_neo=True)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            redmid, "load_config", return_value={"mac": mac_b}
+        ), mock.patch.object(redmid, "save_config", return_value=None), mock.patch.object(
+            redmid, "query_usb_redmi_neo", return_value=None
+        ), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=[dev_a, dev_b]
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ), mock.patch.object(
+            redmid, "bluez_connect_device"
+        ) as mock_bt_conn, mock.patch.object(
+            redmid, "_run_cmd"
+        ) as mock_run_cmd:
+            daemon = redmid.RedmiNeoDaemon()
+            with mock.patch.object(redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"):
+                daemon.refresh_bluez(force_codec=True)
+
+            sock_b = mock.Mock()
+            sent_b: list[bytes] = []
+            sock_b.sendall.side_effect = lambda data: sent_b.append(data)
+            with daemon._lock:
+                daemon._rfcomm_sock = sock_b
+                daemon._rfcomm_mac = mac_b
+                daemon._rfcomm_epoch = daemon._session_epoch
+                daemon._rfcomm_authenticated = True
+                daemon.state["rcsp_connected"] = True
+                daemon.state["usb_connected"] = True
+                daemon.state["usb_sink_name"] = "alsa_output.usb-Redmi-B"
+                daemon.state["usb_volume"] = 50
+                daemon.state["error"] = None
+
+            # Direct admission rejections for stale/empty/invalid expected_mac and stale expected_sink
+            for req in (
+                {"cmd": "anc", "mode": "anc", "expected_mac": mac_a},
+                {"cmd": "multipoint", "enabled": True, "expected_mac": mac_a},
+                {"cmd": "disconnect", "mac": mac_a, "expected_mac": mac_a},
+                {"cmd": "poll", "expected_mac": mac_a},
+                {"cmd": "anc", "mode": "anc", "expected_mac": ""},
+                {"cmd": "anc", "mode": "anc", "expected_mac": "not-a-mac"},
+            ):
+                res = daemon.handle_command(req)
+                self.assertEqual(res["mac"], mac_b)
+                self.assertTrue(res["error"])
+
+            res_usb = daemon.handle_command(
+                {"cmd": "usb-volume", "volume": 90, "expected_sink": "alsa_output.usb-Redmi-A"}
+            )
+            self.assertEqual(res_usb["usb_volume"], 50)
+            self.assertIn("USB audio device changed", res_usb["error"])
+
+            sock_b.sendall.assert_not_called()
+            mock_bt_conn.assert_not_called()
+            mock_run_cmd.assert_not_called()
+            self.assertEqual(daemon.state["anc"], "off")
+            self.assertFalse(daemon.state["multipoint"])
+            self.assertIsNone(daemon.state["error"])
+
+            # Persistent socket reconnect burst: subscribe + delayed stale command for mac_a, then valid mac_b
+            sock_path = Path(tmp) / "test-identity.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(2)
+
+            def _accept_once() -> None:
+                conn, _ = srv.accept()
+                redmid._handle_client(conn, daemon)
+
+            t = threading.Thread(target=_accept_once, daemon=True)
+            t.start()
+
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(3.0)
+            client.connect(str(sock_path))
+            reader = client.makefile("r", encoding="utf-8")
+            try:
+                client.sendall(
+                    (
+                        json.dumps({"cmd": "subscribe", "gen": 1})
+                        + "\n"
+                        + json.dumps({"cmd": "multipoint", "enabled": True, "expected_mac": mac_a, "gen": 2})
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                init_line = json.loads(reader.readline())
+                self.assertEqual(init_line["mac"], mac_b)
+
+                stale_reply = json.loads(reader.readline())
+                self.assertEqual(stale_reply["gen"], 2)
+                self.assertEqual(stale_reply["mac"], mac_b)
+                self.assertFalse(stale_reply["multipoint"])
+                self.assertIn("no longer matches", stale_reply["error"])
+                self.assertEqual(len(sent_b), 0)
+
+                # Matching expected_mac=mac_b succeeds
+                client.sendall(
+                    (json.dumps({"cmd": "multipoint", "enabled": True, "expected_mac": mac_b, "gen": 3}) + "\n").encode("utf-8")
+                )
+                ok_reply = json.loads(reader.readline())
+                self.assertEqual(ok_reply["gen"], 3)
+                self.assertTrue(ok_reply["multipoint"])
+                self.assertIsNone(ok_reply["error"])
+                self.assertEqual(len(sent_b), 1)
+            finally:
+                daemon._stop_event.set()
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+                client.close()
+                srv.close()
+                t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

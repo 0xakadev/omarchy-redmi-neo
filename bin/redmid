@@ -814,6 +814,8 @@ class _AdmissionTicket:
     mac: str
     epoch: int
     sock: socket.socket | None
+    expected_mac: str | None = None
+    mismatch_error: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -1007,29 +1009,63 @@ class RedmiNeoDaemon:
             return False
         return self._is_selected_supported_mac_locked(self._rfcomm_mac)
 
-    def _admit_operation(self) -> _AdmissionTicket:
-        """Captures the currently selected headset and session epoch at operation admission."""
+    def _admit_operation(self, req: dict[str, Any] | None = None) -> _AdmissionTicket:
+        """Captures and validates the target headset and session epoch at operation admission."""
+        has_expected_mac = isinstance(req, dict) and req.get("expected_mac") is not None
+        expected_mac: str | None = None
         with self._lock:
-            mac = str(self.state.get("mac") or "").strip().upper()
+            cur_mac = str(self.state.get("mac") or "").strip().upper()
             epoch = self._session_epoch
+            if has_expected_mac:
+                expected_mac = str(req.get("expected_mac") or "").strip().upper()
+                if not expected_mac or not _MAC_RE.match(expected_mac):
+                    return _AdmissionTicket(
+                        mac=cur_mac,
+                        epoch=epoch,
+                        sock=None,
+                        expected_mac=expected_mac,
+                        mismatch_error="Invalid target headset identity in request",
+                    )
+                if cur_mac != expected_mac or not self._is_supported_mac_locked(expected_mac):
+                    return _AdmissionTicket(
+                        mac=cur_mac,
+                        epoch=epoch,
+                        sock=None,
+                        expected_mac=expected_mac,
+                        mismatch_error="Displayed headset no longer matches active device — action cancelled",
+                    )
             sock = (
                 self._rfcomm_sock
                 if (
                     self._rfcomm_sock is not None
-                    and self._rfcomm_mac == mac
+                    and self._rfcomm_mac == cur_mac
                     and self._rfcomm_epoch == epoch
                 )
                 else None
             )
-            return _AdmissionTicket(mac=mac, epoch=epoch, sock=sock)
+            return _AdmissionTicket(
+                mac=cur_mac,
+                epoch=epoch,
+                sock=sock,
+                expected_mac=expected_mac,
+            )
 
     def _is_ticket_valid_locked(self, ticket: _AdmissionTicket) -> bool:
+        if ticket.mismatch_error is not None:
+            return False
+        if ticket.expected_mac is not None and ticket.mac != ticket.expected_mac:
+            return False
         return (
             bool(ticket.mac)
             and self._session_epoch == ticket.epoch
             and self._is_selected_supported_mac_locked(ticket.mac)
             and (ticket.sock is None or self._rfcomm_sock is ticket.sock)
         )
+
+    def _mismatch_response(self, message: str) -> dict[str, Any]:
+        snap = self._snapshot_state()
+        snap["error"] = message
+        return snap
 
     def _reset_headset_telemetry_locked(self) -> None:
         self.state["firmware"] = None
@@ -2043,6 +2079,8 @@ class RedmiNeoDaemon:
         *,
         anc_action: bool = False,
     ) -> dict[str, Any]:
+        if ticket.mismatch_error is not None:
+            return self._mismatch_response(ticket.mismatch_error)
         switched = False
         with self._lock:
             cur_mac = str(self.state.get("mac") or "").strip().upper()
@@ -2051,11 +2089,25 @@ class RedmiNeoDaemon:
             else:
                 self._set_rcsp_unavailable_error_locked(anc_action=anc_action)
         if switched:
-            snap = self._snapshot_state()
-            snap["error"] = "Selected headset changed before command completed — please retry"
-            return snap
+            return self._mismatch_response("Selected headset changed before command completed — please retry")
         self._notify_subscribers()
         return self._snapshot_state()
+
+    def _resolve_usb_sink(
+        self,
+        req: dict[str, Any],
+        admitted: _AdmissionTicket,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if admitted.mismatch_error is not None:
+            return None, self._mismatch_response(admitted.mismatch_error)
+        has_expected_sink = req.get("expected_sink") is not None
+        expected_sink = str(req.get("expected_sink") or "").strip() if has_expected_sink else None
+        with self._lock:
+            sink = str(self.state.get("usb_sink_name") or "").strip()
+            usb_ok = bool(self.state.get("usb_connected")) and bool(sink)
+            if has_expected_sink and (not expected_sink or not usb_ok or sink != expected_sink):
+                return None, self._mismatch_response("Displayed USB audio device changed — action cancelled")
+        return (sink if sink else None), None
 
     def _execute_rcsp_write(
         self,
@@ -2067,6 +2119,8 @@ class RedmiNeoDaemon:
     ) -> dict[str, Any]:
         """Serializes an RCSP hardware write bound from admission through send and state commit."""
         admitted = ticket if ticket is not None else self._admit_operation()
+        if admitted.mismatch_error is not None:
+            return self._mismatch_response(admitted.mismatch_error)
         with self._write_lock:
             session = self._ensure_bound_session(admitted)
             if session is None:
@@ -2137,7 +2191,7 @@ class RedmiNeoDaemon:
 
     def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or "state")
-        admitted = self._admit_operation()
+        admitted = self._admit_operation(req)
 
         if cmd == "state":
             fresh = bool(req.get("fresh"))
@@ -2145,26 +2199,29 @@ class RedmiNeoDaemon:
             return self._snapshot_state()
 
         if cmd == "poll":
+            if admitted.mismatch_error is not None:
+                return self._mismatch_response(admitted.mismatch_error)
             with self._lock:
                 self.state["error"] = None
             self.refresh_bluez(force_codec=True)
             switched = False
             quiet_elapsed = False
             with self._lock:
-                if (
+                cur_mac = str(self.state.get("mac") or "").strip().upper()
+                if admitted.expected_mac is not None and cur_mac != admitted.expected_mac:
+                    switched = True
+                elif (
                     admitted.mac
                     and self._is_supported_mac_locked(admitted.mac)
-                    and (self.state.get("mac") != admitted.mac or self._session_epoch != admitted.epoch)
+                    and (cur_mac != admitted.mac or self._session_epoch != admitted.epoch)
                 ):
                     switched = True
                 else:
                     quiet_elapsed = (time.monotonic() - self._last_write_ts) >= self.POLL_QUIET_AFTER_WRITE_SEC
             if switched:
-                snap = self._snapshot_state()
-                snap["error"] = "Selected headset changed before poll completed — please retry"
-                return snap
+                return self._mismatch_response("Displayed headset no longer matches active device — action cancelled")
             if quiet_elapsed:
-                poll_ticket = self._admit_operation()
+                poll_ticket = self._admit_operation(req)
                 session = self._ensure_bound_session(poll_ticket, timeout=1.2)
                 if session is not None:
                     self._query_initial_device_state(session)
@@ -2178,6 +2235,8 @@ class RedmiNeoDaemon:
             return {"devices": snap["devices"], "mac": snap["mac"]}
 
         if cmd == "use":
+            if admitted.mismatch_error is not None:
+                return self._mismatch_response(admitted.mismatch_error)
             mac = str(req.get("mac") or "").strip().upper()
             if not _MAC_RE.match(mac):
                 with self._lock:
@@ -2206,6 +2265,8 @@ class RedmiNeoDaemon:
             return self._snapshot_state()
 
         if cmd in ("connect", "disconnect"):
+            if admitted.mismatch_error is not None:
+                return self._mismatch_response(admitted.mismatch_error)
             want_connect = cmd == "connect"
             req_mac = str(req.get("mac") or "").strip().upper()
             self.refresh_bluez(force_codec=False, min_interval=0.0 if req_mac else 1.0)
@@ -2214,7 +2275,9 @@ class RedmiNeoDaemon:
             sock_to_close: socket.socket | None = None
             with self._lock:
                 cur_mac = str(self.state.get("mac") or "").strip().upper()
-                if not req_mac and admitted.mac and cur_mac != admitted.mac and self._is_supported_mac_locked(admitted.mac):
+                if admitted.expected_mac is not None and cur_mac != admitted.expected_mac:
+                    switched_abort = True
+                elif not req_mac and admitted.mac and cur_mac != admitted.mac and self._is_supported_mac_locked(admitted.mac):
                     switched_abort = True
                 else:
                     mac = req_mac or cur_mac
@@ -2491,11 +2554,12 @@ class RedmiNeoDaemon:
             return self._snapshot_state()
 
         if cmd == "usb-volume":
-            with self._lock:
-                sink = self.state.get("usb_sink_name")
+            sink, err_resp = self._resolve_usb_sink(req, admitted)
+            if err_resp is not None:
+                return err_resp
             if sink and "volume" in req:
                 pct = max(0, min(100, int(round(float(req["volume"])))))
-                proc = _run_cmd(["pactl", "set-sink-volume", str(sink), f"{pct}%"], timeout=1.5)
+                proc = _run_cmd(["pactl", "set-sink-volume", sink, f"{pct}%"], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
                     updated = False
                     with self._lock:
@@ -2508,13 +2572,15 @@ class RedmiNeoDaemon:
             return self._snapshot_state()
 
         if cmd == "usb-mute":
-            with self._lock:
-                sink = self.state.get("usb_sink_name")
-                cur_muted = bool(self.state.get("usb_muted", False))
+            sink, err_resp = self._resolve_usb_sink(req, admitted)
+            if err_resp is not None:
+                return err_resp
             if sink:
+                with self._lock:
+                    cur_muted = bool(self.state.get("usb_muted", False))
                 val = req.get("muted")
                 arg = ("1" if bool(val) else "0") if val is not None else "toggle"
-                proc = _run_cmd(["pactl", "set-sink-mute", str(sink), arg], timeout=1.5)
+                proc = _run_cmd(["pactl", "set-sink-mute", sink, arg], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
                     updated = False
                     with self._lock:
@@ -2527,10 +2593,11 @@ class RedmiNeoDaemon:
             return self._snapshot_state()
 
         if cmd == "usb-set-default":
-            with self._lock:
-                sink = self.state.get("usb_sink_name")
+            sink, err_resp = self._resolve_usb_sink(req, admitted)
+            if err_resp is not None:
+                return err_resp
             if sink:
-                proc = _run_cmd(["pactl", "set-default-sink", str(sink)], timeout=1.5)
+                proc = _run_cmd(["pactl", "set-default-sink", sink], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
                     updated = False
                     with self._lock:

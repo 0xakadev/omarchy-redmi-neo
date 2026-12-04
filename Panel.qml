@@ -20,6 +20,7 @@ Panel {
   property bool connecting: false
   property string deviceName: "REDMI Headphones Neo"
   property string deviceMac: ""
+  property string targetMac: ""
   property string saleModel: "M2546E1"
   property string firmware: ""
   property int battery: -1
@@ -33,6 +34,7 @@ Panel {
   property string usbMaxPower: ""
   property string usbSerial: ""
   property string usbSinkName: ""
+  property string rawUsbSinkName: ""
   property int usbVolume: -1
   property bool usbMuted: false
   property bool usbDefaultAudio: false
@@ -212,6 +214,8 @@ Panel {
 
   function applyParsedState(s) {
     if (!s || typeof s !== "object") return;
+    var prevTargetMac = panel.targetMac;
+    var prevRawSink = panel.rawUsbSinkName;
     if (s.connected !== undefined) panel.connected = Boolean(s.connected);
     if (s.bluetooth_connected !== undefined) panel.bluetoothConnected = Boolean(s.bluetooth_connected);
     if (s.usb_connected !== undefined) panel.usbConnected = Boolean(s.usb_connected);
@@ -219,7 +223,10 @@ Panel {
     if (s.rcsp_connected !== undefined) panel.rcspConnected = Boolean(s.rcsp_connected);
     if (s.connecting !== undefined) panel.connecting = Boolean(s.connecting);
     if (s.name) panel.deviceName = Model.neutralizeMarkup(s.name);
-    if (s.mac !== undefined) panel.deviceMac = Model.neutralizeMarkup(s.mac || "");
+    if (s.mac !== undefined) {
+      panel.targetMac = String(s.mac || "").trim().toUpperCase();
+      panel.deviceMac = Model.neutralizeMarkup(s.mac || "");
+    }
     if (s.sale_model) panel.saleModel = Model.neutralizeMarkup(s.sale_model);
     panel.firmware = s.firmware ? Model.neutralizeMarkup(s.firmware) : "";
 
@@ -234,10 +241,28 @@ Panel {
     panel.profile = s.profile ? Model.neutralizeMarkup(s.profile) : "";
     panel.usbMaxPower = s.usb_max_power ? Model.neutralizeMarkup(s.usb_max_power) : "";
     panel.usbSerial = s.usb_serial ? Model.neutralizeMarkup(s.usb_serial) : "";
+    panel.rawUsbSinkName = s.usb_sink_name ? String(s.usb_sink_name).trim() : "";
     panel.usbSinkName = s.usb_sink_name ? Model.neutralizeMarkup(s.usb_sink_name) : "";
     panel.usbVolume = (s.usb_volume !== null && s.usb_volume !== undefined) ? Number(s.usb_volume) : -1;
     panel.usbMuted = Boolean(s.usb_muted);
     panel.usbDefaultAudio = Boolean(s.usb_default_audio);
+
+    if (prevTargetMac !== "" && panel.targetMac !== prevTargetMac) {
+      panel.pendingCmds = panel.pendingCmds.filter(function(item) {
+        return !item || !item.expected_mac || item.expected_mac === panel.targetMac;
+      });
+      panel.ctlQueue = panel.ctlQueue.filter(function(item) {
+        return !item || !item.expectedMac || item.expectedMac === panel.targetMac;
+      });
+    }
+    if (prevRawSink !== "" && panel.rawUsbSinkName !== prevRawSink) {
+      panel.pendingCmds = panel.pendingCmds.filter(function(item) {
+        return !item || !item.expected_sink || item.expected_sink === panel.rawUsbSinkName;
+      });
+      panel.ctlQueue = panel.ctlQueue.filter(function(item) {
+        return !item || !item.expectedSink || item.expectedSink === panel.rawUsbSinkName;
+      });
+    }
 
     if (s.anc) panel.anc = String(s.anc);
     if (s.anc_available !== undefined) panel.ancAvailable = Boolean(s.anc_available);
@@ -290,9 +315,11 @@ Panel {
     if (!trimmed) return;
     try {
       var s = JSON.parse(trimmed);
+      var incomingMac = (s.mac !== undefined) ? String(s.mac || "").trim().toUpperCase() : panel.targetMac;
+      var macChanged = (s.mac !== undefined) && (incomingMac !== panel.targetMac);
       if (s.gen !== undefined) {
-        if (Number(s.gen) < panel.writeGen) return;
-      } else if ((Date.now() - panel.lastWriteMs) < 950) {
+        if (!macChanged && Number(s.gen) < panel.writeGen) return;
+      } else if (!macChanged && (Date.now() - panel.lastWriteMs) < 950) {
         return;
       }
       applyParsedState(s);
@@ -301,17 +328,29 @@ Panel {
     }
   }
 
+  function _isUsbSinkCmd(cmd) {
+    return cmd === "usb-volume" || cmd === "usb-mute" || cmd === "usb-set-default";
+  }
+
+  function _requiresHeadsetMac(cmd) {
+    return cmd !== "state" && cmd !== "scan" && cmd !== "poll" && !panel._isUsbSinkCmd(cmd);
+  }
+
   function _sameReqTarget(a, b) {
     if (!a || !b || !a.cmd || !b.cmd) return false;
     if (a.cmd !== b.cmd) return false;
+    if ((a.expected_mac || "") !== (b.expected_mac || "")) return false;
+    if ((a.expected_sink || "") !== (b.expected_sink || "")) return false;
     if (a.cmd === "gesture") return a.slot === b.slot;
     return true;
   }
 
   function _sameCmdTarget(a, b) {
-    if (!a || !b || a.length === 0 || b.length === 0) return false;
-    if (a[0] !== b[0]) return false;
-    if (a[0] === "gesture") return a.length > 1 && b.length > 1 && a[1] === b[1];
+    if (!a || !b || !a.cmd || !b.cmd) return false;
+    if (a.cmd !== b.cmd) return false;
+    if ((a.expectedMac || "") !== (b.expectedMac || "")) return false;
+    if ((a.expectedSink || "") !== (b.expectedSink || "")) return false;
+    if (a.cmd === "gesture") return a.slot === b.slot;
     return true;
   }
 
@@ -321,7 +360,7 @@ Panel {
     var next = q.shift();
     panel.ctlQueue = q;
     ctlFallbackProc.startedGen = panel.writeGen;
-    ctlFallbackProc.command = [panel.ctlBin].concat(next);
+    ctlFallbackProc.command = [panel.ctlBin].concat(next.args);
     ctlFallbackProc.running = true;
   }
 
@@ -333,12 +372,39 @@ Panel {
 
   function sendCtl(reqObj, cliArgs, isWrite) {
     if (!reqObj || !reqObj.cmd) return;
+    var cmd = String(reqObj.cmd);
+    var curMac = panel.targetMac;
+    var curSink = panel.rawUsbSinkName;
+    var isUsb = panel._isUsbSinkCmd(cmd);
+    var needsMac = panel._requiresHeadsetMac(cmd);
+
+    if (isUsb && curSink === "") return;
+    if (needsMac && curMac === "") {
+      panel.connecting = false;
+      panel.refresh(false);
+      return;
+    }
+
     var writeFlag = (isWrite === undefined) ? true : Boolean(isWrite);
     if (writeFlag) {
       panel.writeGen = panel.writeGen + 1;
       panel.lastWriteMs = Date.now();
     }
     var payload = Object.assign({}, reqObj);
+    var prefixArgs = [];
+    if (isUsb) {
+      payload.expected_sink = curSink;
+      prefixArgs.push("--sink", curSink);
+    } else if (needsMac) {
+      payload.expected_mac = curMac;
+      if ((cmd === "connect" || cmd === "disconnect") && !payload.mac) {
+        payload.mac = curMac;
+      }
+      prefixArgs.push("--device", curMac);
+    } else if (cmd === "poll" && curMac !== "") {
+      payload.expected_mac = curMac;
+      prefixArgs.push("--device", curMac);
+    }
     if (writeFlag) payload.gen = panel.writeGen;
 
     if (panel.sockPath !== "") {
@@ -359,13 +425,20 @@ Panel {
       return;
     }
 
-    var args = cliArgs || [reqObj.cmd];
+    var baseArgs = cliArgs || [cmd];
+    var entry = {
+      cmd: cmd,
+      slot: cmd === "gesture" ? String(reqObj.slot || "") : "",
+      expectedMac: payload.expected_mac || "",
+      expectedSink: payload.expected_sink || "",
+      args: prefixArgs.concat(baseArgs)
+    };
     var cq = panel.ctlQueue.slice();
-    if (cq.length > 0 && _sameCmdTarget(cq[cq.length - 1], args)) {
-      cq[cq.length - 1] = args;
+    if (cq.length > 0 && _sameCmdTarget(cq[cq.length - 1], entry)) {
+      cq[cq.length - 1] = entry;
     } else {
       if (cq.length >= 16) cq.shift();
-      cq.push(args);
+      cq.push(entry);
     }
     panel.ctlQueue = cq;
     _launchNextFallbackCmd();
@@ -446,20 +519,20 @@ Panel {
   }
 
   function setUsbVolume(pct) {
-    if (!panel.usbConnected || panel.usbSinkName === "") return;
+    if (!panel.usbConnected || panel.rawUsbSinkName === "") return;
     var clamped = Math.max(0, Math.min(100, Math.round(pct)));
     panel.usbVolume = clamped;
     sendCtl({ cmd: "usb-volume", volume: clamped }, ["usb-volume", String(clamped)]);
   }
 
   function toggleUsbMute() {
-    if (!panel.usbConnected || panel.usbSinkName === "") return;
+    if (!panel.usbConnected || panel.rawUsbSinkName === "") return;
     panel.usbMuted = !panel.usbMuted;
     sendCtl({ cmd: "usb-mute", muted: panel.usbMuted }, ["usb-mute", panel.usbMuted ? "on" : "off"]);
   }
 
   function setUsbDefaultOutput() {
-    if (!panel.usbConnected || panel.usbSinkName === "") return;
+    if (!panel.usbConnected || panel.rawUsbSinkName === "") return;
     panel.usbDefaultAudio = true;
     sendCtl({ cmd: "usb-set-default" }, ["usb-set-default"]);
   }
@@ -517,7 +590,11 @@ Panel {
           var q = panel.pendingCmds.slice();
           panel.pendingCmds = [];
           for (var i = 0; i < q.length; i++) {
-            daemonSock.write(JSON.stringify(q[i]) + "\n");
+            var item = q[i];
+            if (!item || !item.cmd) continue;
+            if (panel._isUsbSinkCmd(item.cmd) && !item.expected_sink) continue;
+            if (panel._requiresHeadsetMac(item.cmd) && !item.expected_mac) continue;
+            daemonSock.write(JSON.stringify(item) + "\n");
           }
         }
         daemonSock.flush();
