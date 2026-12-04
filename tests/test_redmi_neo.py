@@ -394,6 +394,34 @@ class TestUiSafetyAndQmlConventions(unittest.TestCase):
         self.assertIn("if (needsMac && curMac === \"\")", panel_qml)
         self.assertIn("if (isUsb && curSink === \"\")", panel_qml)
 
+    def test_slider_gestures_bind_target_at_drag_start_and_cancel_on_switch(self) -> None:
+        panel_qml = (ROOT_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("function captureTarget()", panel_qml)
+        self.assertIn("function isTargetCurrent(boundTarget, cmd)", panel_qml)
+        self.assertIn("function sendCtl(reqObj, cliArgs, isWrite, boundTarget)", panel_qml)
+        self.assertIn("if (!panel.isTargetCurrent(boundTarget, cmd)) return;", panel_qml)
+        self.assertIn("function setUsbVolume(pct, boundTarget)", panel_qml)
+        self.assertIn("function setEqBand(index, gainDb, boundTarget)", panel_qml)
+
+        def slider_block(slider_id: str) -> str:
+            start = panel_qml.index(f"id: {slider_id}")
+            end = panel_qml.index("Text {", start)
+            return panel_qml[start:end]
+
+        for slider_id, signal, call in (
+            ("usbVolSlider", "onRawUsbSinkNameChanged", "panel.setUsbVolume(v, bound)"),
+            ("bandSlider", "onTargetMacChanged", "panel.setEqBand(parent.index, v, bound)"),
+        ):
+            block = slider_block(slider_id)
+            # Target captured when the drag starts, not at release
+            self.assertIn("onDraggingChanged", block)
+            self.assertIn("gestureTarget = panel.captureTarget()", block)
+            # Target switch during an active drag cancels the gesture
+            self.assertIn(f"function {signal}()", block)
+            self.assertIn(f"if ({slider_id}.dragging) {slider_id}.gestureCancelled = true", block)
+            self.assertIn("if (cancelled) return;", block)
+            self.assertIn(call, block)
+
     def test_i18n_catalogs_have_matching_keys(self) -> None:
         en = json.loads((ROOT_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
         ar = json.loads((ROOT_DIR / "i18n" / "ar.json").read_text(encoding="utf-8"))

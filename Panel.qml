@@ -370,11 +370,26 @@ Panel {
     bootstrapProc.running = true;
   }
 
-  function sendCtl(reqObj, cliArgs, isWrite) {
+  // Snapshot of the device/sink shown at the start of a user gesture.
+  function captureTarget() {
+    return { mac: panel.targetMac, sink: panel.rawUsbSinkName };
+  }
+
+  // True when a gesture captured with captureTarget() still matches what is displayed.
+  function isTargetCurrent(boundTarget, cmd) {
+    if (!boundTarget) return true;
+    if (panel._isUsbSinkCmd(cmd)) return boundTarget.sink !== "" && boundTarget.sink === panel.rawUsbSinkName;
+    if (panel._requiresHeadsetMac(cmd)) return boundTarget.mac !== "" && boundTarget.mac === panel.targetMac;
+    return true;
+  }
+
+  function sendCtl(reqObj, cliArgs, isWrite, boundTarget) {
     if (!reqObj || !reqObj.cmd) return;
     var cmd = String(reqObj.cmd);
-    var curMac = panel.targetMac;
-    var curSink = panel.rawUsbSinkName;
+    // Drop gestures whose captured target no longer matches the displayed device/sink.
+    if (!panel.isTargetCurrent(boundTarget, cmd)) return;
+    var curMac = boundTarget ? boundTarget.mac : panel.targetMac;
+    var curSink = boundTarget ? boundTarget.sink : panel.rawUsbSinkName;
     var isUsb = panel._isUsbSinkCmd(cmd);
     var needsMac = panel._requiresHeadsetMac(cmd);
 
@@ -502,14 +517,15 @@ Panel {
     sendCtl({ cmd: "eq", preset: preset }, ["eq", preset]);
   }
 
-  function setEqBand(index, gainDb) {
+  function setEqBand(index, gainDb, boundTarget) {
     if (!panel.rcspConnected) return;
+    if (!panel.isTargetCurrent(boundTarget, "eq-bands")) return;
     var nextBands = panel.eqBands.slice();
     while (nextBands.length < 10) nextBands.push(0);
     nextBands[index] = Math.max(-6, Math.min(6, Math.round(gainDb)));
     panel.eqBands = nextBands;
     panel.eq = "custom";
-    sendCtl({ cmd: "eq-bands", bands: nextBands }, ["eq-bands", nextBands.join(",")]);
+    sendCtl({ cmd: "eq-bands", bands: nextBands }, ["eq-bands", nextBands.join(",")], true, boundTarget);
   }
 
   function resetEqBands() {
@@ -518,11 +534,12 @@ Panel {
     sendCtl({ cmd: "eq-reset" }, ["eq-reset"]);
   }
 
-  function setUsbVolume(pct) {
+  function setUsbVolume(pct, boundTarget) {
     if (!panel.usbConnected || panel.rawUsbSinkName === "") return;
+    if (!panel.isTargetCurrent(boundTarget, "usb-volume")) return;
     var clamped = Math.max(0, Math.min(100, Math.round(pct)));
     panel.usbVolume = clamped;
-    sendCtl({ cmd: "usb-volume", volume: clamped }, ["usb-volume", String(clamped)]);
+    sendCtl({ cmd: "usb-volume", volume: clamped }, ["usb-volume", String(clamped)], true, boundTarget);
   }
 
   function toggleUsbMute() {
@@ -980,8 +997,31 @@ Panel {
             step: 2
             integer: true
             value: panel.usbVolume >= 0 ? panel.usbVolume : 0
-            onReleased: function(v) { panel.setUsbVolume(v); }
+            // Gesture is bound to the sink shown when the drag starts; a sink switch mid-drag cancels it.
+            property var gestureTarget: null
+            property bool gestureCancelled: false
+            onDraggingChanged: {
+              if (dragging) {
+                gestureTarget = panel.captureTarget();
+                gestureCancelled = false;
+              }
+            }
+            onReleased: function(v) {
+              var bound = gestureTarget || panel.captureTarget();
+              var cancelled = gestureCancelled;
+              gestureTarget = null;
+              gestureCancelled = false;
+              if (cancelled) return;
+              panel.setUsbVolume(v, bound);
+            }
             onRightClicked: panel.toggleUsbMute()
+
+            Connections {
+              target: panel
+              function onRawUsbSinkNameChanged() {
+                if (usbVolSlider.dragging) usbVolSlider.gestureCancelled = true;
+              }
+            }
           }
 
           Text {
@@ -1343,11 +1383,32 @@ Panel {
             integer: true
             tickCount: 13
             value: parent.bandGain
+            // Gesture is bound to the headset shown when the drag starts; a device switch mid-drag cancels it.
+            property var gestureTarget: null
+            property bool gestureCancelled: false
+            onDraggingChanged: {
+              if (dragging) {
+                gestureTarget = panel.captureTarget();
+                gestureCancelled = false;
+              }
+            }
             onReleased: function(v) {
-              panel.setEqBand(parent.index, v);
+              var bound = gestureTarget || panel.captureTarget();
+              var cancelled = gestureCancelled;
+              gestureTarget = null;
+              gestureCancelled = false;
+              if (cancelled) return;
+              panel.setEqBand(parent.index, v, bound);
             }
             onRightClicked: {
               panel.setEqBand(parent.index, 0);
+            }
+
+            Connections {
+              target: panel
+              function onTargetMacChanged() {
+                if (bandSlider.dragging) bandSlider.gestureCancelled = true;
+              }
             }
           }
 
