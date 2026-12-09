@@ -6,10 +6,21 @@
 function neutralizeMarkup(value) {
   if (value === null || value === undefined) return "";
   return String(value)
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "")
     .replace(/&/g, "\uFF06")
     .replace(/</g, "\uFF1C")
     .replace(/>/g, "\uFF1E");
+}
+
+function finiteOr(val, fallback) {
+  if (val === null || val === undefined || typeof val === "boolean") return fallback;
+  var n = Number(val);
+  return isFinite(n) ? n : fallback;
+}
+
+function isValidPct(val) {
+  var n = finiteOr(val, -1);
+  return n >= 0 && n <= 100;
 }
 
 // Bar icon reflects connection state, wired USB-C mode, Find-device alarm, and active ANC mode.
@@ -33,22 +44,96 @@ function connectionStatusLabel(tr, connected, connecting, usbConnected, bluetoot
 
 function batteryGlyph(pct, charging) {
   if (charging) return "󰂄";
-  if (pct === null || pct === undefined || pct < 0) return "󰂑";
-  if (pct >= 90) return "󰁹";
-  if (pct >= 70) return "󰂀";
-  if (pct >= 50) return "󰁾";
-  if (pct >= 30) return "󰁼";
-  if (pct >= 15) return "󰁺";
+  var n = finiteOr(pct, -1);
+  if (n < 0) return "󰂑";
+  if (n >= 90) return "󰁹";
+  if (n >= 70) return "󰂀";
+  if (n >= 50) return "󰁾";
+  if (n >= 30) return "󰁼";
+  if (n >= 15) return "󰁺";
   return "󰂎";
 }
 
-function formatBattery(pct) {
-  if (pct === null || pct === undefined || pct < 0 || pct > 100) return "—";
-  return Math.round(Number(pct)) + "%";
+// Single-pass %1..%3 placeholder substitution (translated strings may reorder arguments).
+function fmt(template, a, b, c) {
+  var args = [a, b, c];
+  return String(template === null || template === undefined ? "" : template).replace(/%([1-3])/g, function(m, idx) {
+    var val = args[Number(idx) - 1];
+    return (val === null || val === undefined) ? "" : String(val);
+  });
+}
+
+function formatBattery(pct, estimated) {
+  if (!isValidPct(pct)) return "—";
+  return (estimated ? "~" : "") + Math.round(finiteOr(pct, 0)) + "%";
+}
+
+function barChargingLabel(charging, pct, usbConnected, usbChargeGain) {
+  if (!charging) return "";
+  if (isValidPct(pct)) {
+    return "󰂄 " + Math.round(finiteOr(pct, 0)) + "%";
+  }
+  var gain = finiteOr(usbChargeGain, -1);
+  if (usbConnected && gain > 0) {
+    return "󰂄 +" + Math.round(gain) + "%";
+  }
+  return "󰂄";
+}
+
+function formatLiveBattery(pct, pctPrecise, charging, estimated) {
+  var pp = finiteOr(pctPrecise, -1);
+  if (charging && estimated && pp >= 0 && pp < 100) {
+    return pp.toFixed(1) + "%";
+  }
+  if (!isValidPct(pct)) return "—";
+  return (estimated && !charging ? "~" : "") + Math.round(finiteOr(pct, 0)) + "%";
+}
+
+function formatElapsedDuration(seconds) {
+  var raw = finiteOr(seconds, -1);
+  if (raw < 0) return "";
+  var total = Math.max(0, Math.floor(raw));
+  var h = Math.floor(total / 3600);
+  var m = Math.floor((total % 3600) / 60);
+  var s = total % 60;
+  var pad2 = function(n) { return n < 10 ? ("0" + n) : String(n); };
+  if (h > 0) return h + "h " + pad2(m) + "m " + pad2(s) + "s";
+  return m + "m " + pad2(s) + "s";
+}
+
+function formatChargeEta(tr, etaMinutes) {
+  var t = tr || function(k) { return k; };
+  var raw = finiteOr(etaMinutes, -1);
+  if (raw < 0) return "";
+  var mins = Math.round(raw);
+  if (mins <= 0) return t("battery.full");
+  if (mins >= 60) {
+    var h = Math.floor(mins / 60);
+    var m = mins % 60;
+    if (m === 0) return fmt(t("battery.eta_hours"), h);
+    return fmt(t("battery.eta_hm"), h, m);
+  }
+  return fmt(t("battery.eta_min"), mins);
+}
+
+function batteryProgressRatio(pct, usbConnected, rcspConnected, usbChargeGain, pctPrecise) {
+  var pp = finiteOr(pctPrecise, -1);
+  if (pp >= 0 && pp <= 100) {
+    return Math.max(0, Math.min(1, pp / 100.0));
+  }
+  if (isValidPct(pct)) {
+    return Math.max(0, Math.min(1, finiteOr(pct, 0) / 100.0));
+  }
+  var gain = finiteOr(usbChargeGain, -1);
+  if (usbConnected && gain > 0) {
+    return Math.max(0.06, Math.min(1, gain / 100.0));
+  }
+  if (usbConnected && !rcspConnected) return 0.15;
+  return 0;
 }
 
 function formatGainDb(val) {
-  var n = Math.round(Number(val) || 0);
+  var n = Math.round(finiteOr(val, 0));
   if (n > 0) return "+" + n + " dB";
   return n + " dB";
 }
@@ -76,7 +161,7 @@ function gesturesEqual(a, b) {
 }
 
 function formatFreqLabel(hz) {
-  var n = Number(hz) || 0;
+  var n = finiteOr(hz, 0);
   if (n >= 1000) {
     if (n % 1000 === 0) return (n / 1000) + "k";
     return (n / 1000).toFixed(1) + "k";

@@ -76,6 +76,8 @@ omarchy plugin update 0xakadev.redmi-neo
 - **Audio Stream Telemetry**: Reads active ALSA `/proc/asound` and PipeWire (`pactl`) format, profile (`USB-C Duplex` / `USB-C Audio`), and USB `bMaxPower`
 - **Integrated Output Controls**: Switch the default PipeWire sink (`Set Output` / `Active Output`), drag the USB-C volume slider (`0–100%`), or toggle mute directly in the panel
 - **Clean State Preservation**: Displays charging status over USB-C and preserves your Bluetooth ANC, EQ, and last-known battery settings across wired sessions (with seamless `USB-C + Bluetooth` hybrid support)
+- **4-Tier USB-C Battery Detection**: The headset powers down its Bluetooth radio on a data cable and exposes no battery over USB, so the daemon resolves the level in priority order: (1) live RCSP over Bluetooth, (2) a kernel `power_supply` / UPower peripheral battery matched strictly to `2717:50F0` / serial / MAC (never the laptop battery), (3) BlueZ `Battery1` or the companion BLE advertisement beacon (matched by the MAC tail in the `0x1727` data), and (4) a 600 mAh / 300 mA CC/CV charge estimator driven by the kernel's `power/connected_duration` and anchored to the last live reading. Estimated values are shown with a `~` prefix plus an ETA to full, and sessions persist across daemon restarts without double counting.
+- **Manual calibration**: `redmictl usb-battery <0..100>` re-anchors the estimator at the current moment.
 
 ---
 
@@ -119,6 +121,7 @@ omarchy-shell 0xakadev.redmi-neo.anc set cycle
 | | `eq-bands <b0,...,b9>` / `eq-reset` | Set 10-band custom EQ gains (`-6..6` dB) or reset to `0 dB` |
 | **USB-C Audio** | `usb-volume <0..100>` / `usb-mute [on\|off]` | Control wired USB-C PipeWire sink volume and mute state |
 | | `usb-set-default` | Set the wired USB-C headset as the default PipeWire output sink |
+| | `usb-battery <0..100>` | Calibrate the USB-C charge estimator to a known battery percentage |
 | **Features & MFB** | `multipoint <on\|off>` / `game-mode <on\|off>` | Toggle dual-device connection or low-latency game mode |
 | | `auto-answer <on\|off>` / `ear-detection <on\|off>` | Toggle auto-answer calls or in-ear detection |
 | | `find <on\|off>` | Ring or stop ringing the headphones |

@@ -78,5 +78,14 @@
   "cycle.anc_trans": "ANC / Transparency",
   "cycle.anc_off": "ANC / Off",
   "cycle.trans_off": "Transparency / Off",
+  "status.usb_estimated": "USB-C Est.",
+  "status.usb_live": "USB-C Live",
+  "battery.full": "Full",
+  "battery.eta_min": "~%1m to full",
+  "battery.eta_hours": "~%1h to full",
+  "battery.eta_hm": "~%1h %2m to full",
+  "battery.usb_est_detail": "From %1% (+%2%) · %3",
+  "battery.usb_full_hint": "Charged to ~100% via USB-C · Connect Bluetooth to verify",
+  "battery.usb_gain_detail": "Charged +%1% (%2m on USB-C) · Connect Bluetooth once to calibrate",
   "footer.Model": "Model M2546E1"
 }

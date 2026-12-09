@@ -36,9 +36,11 @@ jobs:
             echo "Release ${TAG} already exists."
             exit 0
           fi
-          git tag -l --format='%(contents)' "${TAG}" > /tmp/release-notes.md
-          if [ -s /tmp/release-notes.md ]; then
-            gh release create "${TAG}" --verify-tag --title "${TITLE}" --notes-file /tmp/release-notes.md
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          git for-each-ref --format='%(contents)' "refs/tags/${TAG}" > "${NOTES_FILE}"
+          if [ -s "${NOTES_FILE}" ]; then
+            gh release create "${TAG}" --verify-tag --title "${TITLE}" --notes-file "${NOTES_FILE}"
           else
             gh release create "${TAG}" --verify-tag --title "${TITLE}" --generate-notes
           fi

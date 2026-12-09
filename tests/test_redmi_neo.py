@@ -796,6 +796,8 @@ class TestUsbCableMode(unittest.TestCase):
             (dev / "serial").write_text("73670/CEAGDF6QT0\n", encoding="utf-8")
             (dev / "bcdDevice").write_text("2681\n", encoding="utf-8")
             (dev / "bMaxPower").write_text("300mA\n", encoding="utf-8")
+            (dev / "power").mkdir()
+            (dev / "power" / "connected_duration").write_text("1001761\n", encoding="utf-8")
 
             found = redmid.query_usb_redmi_neo(sysfs_usb_root=root)
             self.assertIsNotNone(found)
@@ -805,6 +807,7 @@ class TestUsbCableMode(unittest.TestCase):
             self.assertEqual(found["product"], "REDMI Headphones Neo")
             self.assertEqual(found["serial"], "73670/CEAGDF6QT0")
             self.assertEqual(found["max_power"], "300mA")
+            self.assertEqual(found["connected_duration_ms"], 1001761)
 
             # Unauthorized USB device must be ignored
             (dev / "authorized").write_text("0\n", encoding="utf-8")
@@ -881,7 +884,8 @@ class TestUsbCableMode(unittest.TestCase):
             "serial": "73670/CEAGDF6QT0",
             "bcd_device": "2681",
             "max_power": "300mA",
-            "sysfs_path": "/sys/bus/usb/devices/1-5",
+            "sysfs_path": "/nonexistent/sys/bus/usb/devices/1-5",
+            "connected_duration_ms": 0,
         }
         bt_dev = {
             "path": "/org/bluez/hci0/dev_A0_90_B5_F8_E2_A7",
@@ -910,7 +914,11 @@ class TestUsbCableMode(unittest.TestCase):
                 "adaptive_anc": True,
                 "eq": "voice",
             },
-        ), mock.patch.object(redmid, "save_config", side_effect=lambda d: saved_cfg.update(d)):
+        ), mock.patch.object(
+            redmid, "save_config", side_effect=lambda d: saved_cfg.update(d)
+        ), mock.patch.object(redmid, "query_sysfs_usb_battery", return_value=None), mock.patch.object(
+            redmid, "query_upower_usb_battery", return_value=None
+        ):
             daemon = redmid.RedmiNeoDaemon()
 
             with mock.patch.object(redmid, "query_usb_redmi_neo", return_value=usb_info), mock.patch.object(
@@ -936,9 +944,12 @@ class TestUsbCableMode(unittest.TestCase):
             self.assertEqual(snap["connection_type"], "usb")
             self.assertTrue(snap["charging"])
             self.assertTrue(snap["usb_charging"])
-            # Stale pre-cable battery must not be displayed as live over USB-C
-            self.assertIsNone(snap["battery"])
-            self.assertEqual(snap["battery_source"], "usb")
+            # No live source exists on the cable: the CC/CV estimator anchors to the pre-cable 10%
+            self.assertEqual(snap["battery"], 10)
+            self.assertTrue(snap["battery_estimated"])
+            self.assertEqual(snap["battery_source"], "usb_estimated")
+            self.assertEqual(snap["usb_charge_anchor"], 10)
+            self.assertEqual(snap["usb_charge_eta_minutes"], 110)
             self.assertEqual(snap["codec"], "PCM 24-bit/48kHz")
             self.assertEqual(snap["profile"], "USB-C Duplex")
             self.assertEqual(snap["usb_volume"], 45)
@@ -954,6 +965,28 @@ class TestUsbCableMode(unittest.TestCase):
             self.assertEqual(saved_cfg.get("anc_level"), "deep")
             self.assertEqual(saved_cfg.get("eq"), "voice")
             self.assertEqual(saved_cfg.get("last_battery"), 10)
+
+            # 30 minutes later on the cable (kernel connected_duration) the estimate has advanced to 40%
+            usb_info["connected_duration_ms"] = 30 * 60 * 1000
+            with mock.patch.object(redmid, "query_usb_redmi_neo", return_value=usb_info), mock.patch.object(
+                redmid, "query_bluez_devices", return_value=[bt_dev]
+            ), mock.patch.object(
+                redmid,
+                "query_usb_audio_info",
+                return_value={
+                    "codec": "PCM 24-bit/48kHz",
+                    "profile": "USB-C Duplex",
+                    "sink_name": "alsa_output.usb-Generic_REDMI_Headphones_Neo_73670_CEAGDF6QT0-00.analog-stereo",
+                    "volume": 45,
+                    "muted": False,
+                    "is_default": True,
+                },
+            ):
+                daemon.refresh_bluez(force_codec=True)
+            snap_later = daemon._snapshot_state()
+            self.assertEqual(snap_later["battery"], 40)
+            self.assertEqual(snap_later["usb_charge_gain"], 30)
+            self.assertEqual(snap_later["usb_charge_eta_minutes"], 80)
 
             # Hardware write without Bluetooth RCSP must keep ANC off and report a clear error
             res = daemon.handle_command({"cmd": "anc", "mode": "anc"})
@@ -981,7 +1014,8 @@ class TestUsbCableMode(unittest.TestCase):
             self.assertFalse(snap_after["charging"])
             self.assertFalse(snap_after["usb_charging"])
             self.assertIsNone(snap_after["codec"])
-            self.assertEqual(snap_after["battery"], 10)
+            self.assertEqual(snap_after["battery"], 40)
+            self.assertTrue(snap_after["battery_estimated"])
             self.assertEqual(snap_after["battery_source"], "cached")
             self.assertTrue(snap_after["anc_available"])
             self.assertEqual(snap_after["anc"], "anc")
@@ -1888,6 +1922,888 @@ class TestSessionBindingAndAuthEnforcement(unittest.TestCase):
                 client.close()
                 srv.close()
                 t.join(timeout=2.0)
+
+
+class TestUsbBatteryDetectionAndChargingEngine(unittest.TestCase):
+    MAC = "A0:90:B5:F8:E2:A7"
+    SINK = "alsa_output.usb-Generic_REDMI_Headphones_Neo_73670_CEAGDF6QT0-00.analog-stereo"
+
+    @staticmethod
+    def _usb_info(duration_ms: int | None = 0) -> dict[str, object]:
+        return {
+            "vid": "2717",
+            "pid": "50f0",
+            "product": "REDMI Headphones Neo",
+            "manufacturer": "Generic",
+            "serial": "73670/CEAGDF6QT0",
+            "bcd_device": "2681",
+            "max_power": "300mA",
+            "connected_duration_ms": duration_ms,
+            # Deliberately non-existent so the daemon never reads the host's real USB tree
+            "sysfs_path": "/nonexistent/sys/bus/usb/devices/1-5",
+        }
+
+    @classmethod
+    def _bt_dev(cls, **overrides: object) -> dict[str, object]:
+        dev: dict[str, object] = {
+            "path": "/org/bluez/hci0/dev_A0_90_B5_F8_E2_A7",
+            "mac": cls.MAC,
+            "name": "REDMI Headphones Neo",
+            "alias": "REDMI Headphones Neo",
+            "connected": False,
+            "paired": True,
+            "uuids": [],
+            "bluez_battery": None,
+            "beacon_battery": None,
+            "beacon_charging": False,
+            "vid": None,
+            "pid": None,
+            "mac_tail": None,
+            "is_redmi_neo": True,
+        }
+        dev.update(overrides)
+        return dev
+
+    def _refresh(self, daemon, usb_info, devices, kernel=None) -> None:
+        from unittest import mock
+
+        with mock.patch.object(redmid, "query_usb_redmi_neo", return_value=usb_info), mock.patch.object(
+            redmid, "query_bluez_devices", return_value=devices
+        ), mock.patch.object(
+            redmid,
+            "query_usb_audio_info",
+            return_value={
+                "codec": "PCM 24-bit/48kHz",
+                "profile": "USB-C Duplex",
+                "sink_name": self.SINK,
+                "volume": 45,
+                "muted": False,
+                "is_default": True,
+            },
+        ), mock.patch.object(
+            redmid, "query_audio_codec", return_value={"codec": "AAC", "profile": "A2DP"}
+        ), mock.patch.object(
+            redmid, "query_sysfs_usb_battery", return_value=kernel
+        ), mock.patch.object(
+            redmid, "query_upower_usb_battery", return_value=None
+        ), mock.patch.object(
+            redmid.RedmiNeoDaemon, "_connect_rfcomm_worker"
+        ):
+            daemon.refresh_bluez(force_codec=True)
+
+    def test_cc_cv_curve_bijection_continuity_and_power_scaling(self) -> None:
+        for soc in range(0, 101):
+            minutes = protocol.soc_to_charge_minutes(soc)
+            self.assertAlmostEqual(protocol.charge_minutes_to_soc(minutes), float(soc), places=6)
+
+        # C1 continuity at the CC -> CV knee (80%): slope is 1 %/min on both sides
+        eps = 0.01
+        left = (protocol.charge_minutes_to_soc(80.0) - protocol.charge_minutes_to_soc(80.0 - eps)) / eps
+        right = (protocol.charge_minutes_to_soc(80.0 + eps) - protocol.charge_minutes_to_soc(80.0)) / eps
+        self.assertAlmostEqual(left, 1.0, places=2)
+        self.assertAlmostEqual(right, 1.0, places=1)
+        self.assertEqual(protocol.charge_minutes_to_soc(120.0), 100.0)
+        self.assertEqual(protocol.charge_minutes_to_soc(-5.0), 0.0)
+
+        # Never claim 100% before the full 120 equivalent minutes have elapsed
+        almost = protocol.estimate_usb_charging(95, 19 * 60_000, "300mA")
+        self.assertEqual(almost["battery"], 99)
+        self.assertLessEqual(almost["battery_precise"], 99.9)
+        self.assertEqual(almost["usb_charge_seconds"], 19 * 60)
+        self.assertFalse(almost["usb_charge_full"])
+        self.assertGreaterEqual(almost["usb_charge_eta_minutes"], 1)
+        done = protocol.estimate_usb_charging(95, 25 * 60_000, "300mA")
+        self.assertEqual(done["battery"], 100)
+        self.assertEqual(done["battery_precise"], 100.0)
+        self.assertEqual(done["usb_charge_gain_precise"], 5.0)
+        self.assertTrue(done["usb_charge_full"])
+        self.assertEqual(done["usb_charge_eta_minutes"], 0)
+
+        # bMaxPower scaling: weaker ports charge slower, stronger ports are capped at the 0.5C rate
+        self.assertEqual(protocol.estimate_usb_charging(0, 30 * 60_000, "300mA")["battery"], 30)
+        self.assertEqual(protocol.estimate_usb_charging(0, 30 * 60_000, "100mA")["battery"], 10)
+        self.assertEqual(protocol.estimate_usb_charging(0, 30 * 60_000, "500mA")["battery"], 30)
+        self.assertEqual(protocol.parse_usb_max_power_ma("300mA"), 300)
+        self.assertIsNone(protocol.parse_usb_max_power_ma("garbage"))
+        self.assertIsNone(protocol.parse_usb_max_power_ma(None))
+
+        # Unknown baseline: no fabricated percentage, only gain + ETA until the full cycle completes
+        unknown = protocol.estimate_usb_charging(None, 60 * 60_000, "300mA")
+        self.assertIsNone(unknown["battery"])
+        self.assertFalse(unknown["battery_estimated"])
+        self.assertEqual(unknown["battery_source"], "usb")
+        self.assertEqual(unknown["usb_charge_gain"], 60)
+        full_unknown = protocol.estimate_usb_charging(None, 125 * 60_000, "300mA")
+        self.assertEqual(full_unknown["battery"], 100)
+        self.assertTrue(full_unknown["usb_charge_full"])
+
+    def test_retroactive_boot_recovery_and_restart_idempotence(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "omarchy-redmi-neo"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"last_battery": 5, "mac": self.MAC}), encoding="utf-8"
+            )
+            usb_info = self._usb_info(1_001_761)  # headset already plugged in for ~16.7 minutes at boot
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                daemon1 = redmid.RedmiNeoDaemon()
+                self._refresh(daemon1, usb_info, [self._bt_dev()])
+                snap1 = daemon1._snapshot_state()
+                self.assertEqual(snap1["battery"], 22)
+                self.assertAlmostEqual(snap1["battery_precise"], 21.7, places=1)
+                self.assertEqual(snap1["usb_charge_seconds"], 1002)
+                self.assertAlmostEqual(snap1["usb_charge_gain_precise"], 16.7, places=1)
+                self.assertTrue(snap1["battery_estimated"])
+                self.assertEqual(snap1["usb_charge_anchor"], 5)
+                self.assertEqual(snap1["usb_charge_gain"], 17)
+                self.assertEqual(snap1["usb_charge_eta_minutes"], 99)
+
+                # live_charge state command refreshes sub-percent SoC & elapsed seconds cleanly
+                usb_info["connected_duration_ms"] = 1_007_761  # +6s -> +0.1%
+                with mock.patch.object(redmid, "query_usb_redmi_neo", return_value=usb_info), mock.patch.object(
+                    redmid, "query_sysfs_usb_battery", return_value=None
+                ), mock.patch.object(redmid, "query_upower_usb_battery", return_value=None):
+                    live_snap = daemon1.handle_command({"cmd": "state", "live_charge": True})
+                self.assertEqual(live_snap["usb_charge_seconds"], 1008)
+                self.assertAlmostEqual(live_snap["battery_precise"], 21.8, places=1)
+
+                usb_info["connected_duration_ms"] = 1_001_761
+
+                saved = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertIn("usb_charge_session", saved)
+                self.assertEqual(saved["usb_charge_session"]["anchor_battery"], 5)
+
+                # A restarted daemon at the same cable uptime must NOT count the same minutes twice
+                daemon2 = redmid.RedmiNeoDaemon()
+                self._refresh(daemon2, usb_info, [self._bt_dev()])
+                snap2 = daemon2._snapshot_state()
+                self.assertEqual(snap2["battery"], 22)
+                self.assertEqual(snap2["usb_charge_anchor"], 5)
+                self.assertEqual(snap2["usb_charge_gain"], 17)
+
+    def test_sysfs_power_supply_matching_ignores_laptop_and_daemon_prefers_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def make(name: str, **files: str) -> None:
+                d = root / name
+                d.mkdir()
+                for fname, content in files.items():
+                    (d / fname).write_text(content + "\n", encoding="utf-8")
+
+            make("AC", type="Mains", online="1")
+            make(
+                "BAT0",
+                type="Battery",
+                capacity="100",
+                status="Full",
+                model_name="Primary",
+                uevent="POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_MANUFACTURER=Hewlett-Packard",
+            )
+            usb = self._usb_info(0)
+
+            # Only laptop supplies exist -> nothing matches
+            self.assertIsNone(redmid.query_sysfs_usb_battery(usb, mac=self.MAC, power_supply_root=root))
+
+            make(
+                "hid-2717:50f0-battery",
+                type="Battery",
+                capacity="73",
+                status="Charging",
+                uevent="POWER_SUPPLY_NAME=hid-2717:50f0-battery",
+            )
+            found = redmid.query_sysfs_usb_battery(usb, mac=self.MAC, power_supply_root=root)
+            assert found is not None
+            self.assertEqual(found["battery"], 73)
+            self.assertEqual(found["source"], "sysfs")
+            self.assertTrue(found["charging"])
+            self.assertFalse(found["full"])
+
+            (root / "hid-2717:50f0-battery" / "status").write_text("Full\n", encoding="utf-8")
+            full = redmid.query_sysfs_usb_battery(usb, mac=self.MAC, power_supply_root=root)
+            assert full is not None
+            self.assertTrue(full["full"])
+
+            # Empty / non-existent root is handled gracefully
+            self.assertIsNone(redmid.query_sysfs_usb_battery(usb, mac=self.MAC, power_supply_root=root / "missing"))
+
+        from unittest import mock
+
+        with mock.patch.object(redmid, "load_config", return_value={"last_battery": 10, "mac": self.MAC}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            self._refresh(
+                daemon,
+                self._usb_info(5 * 60_000),
+                [self._bt_dev()],
+                kernel={"battery": 73, "charging": True, "full": False, "source": "sysfs"},
+            )
+            snap = daemon._snapshot_state()
+            self.assertEqual(snap["battery"], 73)
+            self.assertFalse(snap["battery_estimated"])
+            self.assertEqual(snap["battery_source"], "sysfs")
+            self.assertTrue(snap["charging"])
+            self.assertEqual(snap["usb_charge_anchor"], 73)
+            self.assertEqual(snap["usb_charge_gain"], 0)
+            self.assertFalse(snap["usb_charge_full"])
+
+            # Kernel reports "Full" -> full flag and zero ETA
+            self._refresh(
+                daemon,
+                self._usb_info(6 * 60_000),
+                [self._bt_dev()],
+                kernel={"battery": 100, "charging": True, "full": True, "source": "sysfs"},
+            )
+            snap_full = daemon._snapshot_state()
+            self.assertEqual(snap_full["battery"], 100)
+            self.assertTrue(snap_full["usb_charge_full"])
+            self.assertEqual(snap_full["usb_charge_eta_minutes"], 0)
+
+        # Without a peripheral supply the estimator takes over
+        with mock.patch.object(redmid, "load_config", return_value={"last_battery": 10, "mac": self.MAC}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon2 = redmid.RedmiNeoDaemon()
+            self._refresh(daemon2, self._usb_info(0), [self._bt_dev()], kernel=None)
+            snap2 = daemon2._snapshot_state()
+            self.assertTrue(snap2["battery_estimated"])
+            self.assertEqual(snap2["battery_source"], "usb_estimated")
+
+    def test_upower_matching_ignores_laptop_and_matches_by_identity(self) -> None:
+        from unittest import mock
+
+        def make_bus(headset_props: dict[str, object]):
+            paths = [
+                "/org/freedesktop/UPower/devices/line_power_AC",
+                "/org/freedesktop/UPower/devices/battery_BAT0",
+                "/org/freedesktop/UPower/devices/DisplayDevice",
+                "/org/freedesktop/UPower/devices/headset_x",
+            ]
+            props_by_path = {
+                paths[1]: {
+                    "Type": 2,
+                    "NativePath": "BAT0",
+                    "Model": "Primary",
+                    "Serial": "02193",
+                    "Percentage": 100.0,
+                    "State": 4,
+                },
+                paths[3]: headset_props,
+            }
+            bus = mock.Mock()
+
+            def call_blocking(service, path, iface, method, sig, args, timeout=None):
+                if method == "EnumerateDevices":
+                    return paths
+                if method == "GetAll":
+                    return props_by_path.get(str(path), {})
+                raise AssertionError(f"unexpected call {method}")
+
+            bus.call_blocking.side_effect = call_blocking
+            return bus
+
+        usb = self._usb_info(0)
+        by_native = make_bus(
+            {"Type": 2, "NativePath": "hid-2717:50f0-battery", "Model": "x", "Serial": "", "Percentage": 64.0, "State": 1}
+        )
+        with mock.patch.object(redmid, "dbus", object()), mock.patch.object(
+            redmid, "_get_system_bus", return_value=by_native
+        ):
+            res = redmid.query_upower_usb_battery(usb, mac=self.MAC)
+        self.assertEqual(res, {"battery": 64, "charging": True, "full": False, "source": "upower"})
+
+        by_serial = make_bus(
+            {"Type": 2, "NativePath": "zzz", "Model": "Headset", "Serial": "73670/CEAGDF6QT0", "Percentage": 40.0, "State": 4}
+        )
+        with mock.patch.object(redmid, "dbus", object()), mock.patch.object(
+            redmid, "_get_system_bus", return_value=by_serial
+        ):
+            res_serial = redmid.query_upower_usb_battery(usb, mac="")
+        assert res_serial is not None
+        self.assertEqual(res_serial["battery"], 40)
+        self.assertTrue(res_serial["full"])
+
+        by_mac = make_bus(
+            {"Type": 2, "NativePath": "dev_A0_90_B5_F8_E2_A7", "Model": "", "Serial": "", "Percentage": 55.0, "State": 2}
+        )
+        with mock.patch.object(redmid, "dbus", object()), mock.patch.object(
+            redmid, "_get_system_bus", return_value=by_mac
+        ):
+            res_mac = redmid.query_upower_usb_battery({"serial": ""}, mac=self.MAC)
+        assert res_mac is not None
+        self.assertEqual(res_mac["battery"], 55)
+        self.assertFalse(res_mac["charging"])  # discharging and no USB cable present
+
+        unrelated = make_bus(
+            {"Type": 5, "NativePath": "mouse", "Model": "MX Master", "Serial": "123", "Percentage": 90.0, "State": 2}
+        )
+        with mock.patch.object(redmid, "dbus", object()), mock.patch.object(
+            redmid, "_get_system_bus", return_value=unrelated
+        ):
+            self.assertIsNone(redmid.query_upower_usb_battery(usb, mac=self.MAC))
+
+        with mock.patch.object(redmid, "dbus", None):
+            self.assertIsNone(redmid.query_upower_usb_battery(usb, mac=self.MAC))
+
+    def test_companion_ble_rpa_charging_beacon_and_bluez_charging_flag(self) -> None:
+        from unittest import mock
+
+        parsed = protocol.parse_manufacturer_data(
+            {
+                0x1727: bytes.fromhex("08030250f0b5f8e2a708"),
+                0xFFFF: bytes.fromhex("16013a880e04") + bytes([65 | 0x80, 0x7F, 0x7F]) + b"\x00" * 8,
+            }
+        )
+        self.assertEqual(parsed["mac_tail"], "B5:F8:E2:A7")
+        self.assertEqual(parsed["battery"], 65)
+        self.assertTrue(parsed["charging"])
+
+        companion = self._bt_dev(
+            path="/org/bluez/hci0/dev_63_9C_00_DD_BD_6F",
+            mac="63:9C:00:DD:BD:6F",
+            name="63-9C-00-DD-BD-6F",
+            alias="63-9C-00-DD-BD-6F",
+            beacon_battery=65,
+            beacon_charging=True,
+            vid="2717",
+            pid="50f0",
+            mac_tail="B5:F8:E2:A7",
+            paired=False,
+        )
+        with mock.patch.object(redmid, "load_config", return_value={"last_battery": 5, "mac": self.MAC}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            self._refresh(daemon, self._usb_info(2 * 60_000), [self._bt_dev(), companion])
+            snap = daemon._snapshot_state()
+            self.assertEqual(snap["mac"], self.MAC)
+            self.assertEqual(snap["battery"], 65)
+            self.assertFalse(snap["battery_estimated"])
+            self.assertEqual(snap["battery_source"], "beacon")
+            self.assertTrue(snap["charging"])
+
+        # BlueZ Battery1 while connected on a power-only charger keeps the charging flag from the beacon
+        with mock.patch.object(redmid, "load_config", return_value={"mac": self.MAC}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon2 = redmid.RedmiNeoDaemon()
+            self._refresh(
+                daemon2,
+                None,
+                [self._bt_dev(connected=True, bluez_battery=80, beacon_battery=80, beacon_charging=True)],
+            )
+            snap2 = daemon2._snapshot_state()
+            self.assertEqual(snap2["battery"], 80)
+            self.assertEqual(snap2["battery_source"], "bluez")
+            self.assertTrue(snap2["charging"])
+            self.assertFalse(snap2["usb_connected"])
+            self.assertIsNone(snap2["usb_charge_anchor"])
+
+    def test_usb_battery_manual_calibration_cli_and_daemon(self) -> None:
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("redmictl_batt", str(BIN_DIR / "redmictl"))
+        spec = importlib.util.spec_from_loader("redmictl_batt", loader)
+        assert spec is not None
+        redmictl = importlib.util.module_from_spec(spec)
+        loader.exec_module(redmictl)
+
+        self.assertEqual(
+            redmictl.build_command_from_argv(["usb-battery", "55"]), {"cmd": "usb-battery", "battery": 55}
+        )
+        self.assertEqual(
+            redmictl.build_command_from_argv(["usb-battery", "54.6"]), {"cmd": "usb-battery", "battery": 55}
+        )
+        for bad in (["usb-battery"], ["usb-battery", "-1"], ["usb-battery", "105"], ["usb-battery", "abc"]):
+            with self.assertRaises(ValueError):
+                redmictl.build_command_from_argv(bad)
+
+        usb_info = self._usb_info(0)
+        with mock.patch.object(redmid, "load_config", return_value={"last_battery": 10, "mac": self.MAC}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            self._refresh(daemon, usb_info, [self._bt_dev()])
+            usb_info["connected_duration_ms"] = 20 * 60_000
+            self._refresh(daemon, usb_info, [self._bt_dev()])
+            self.assertEqual(daemon._snapshot_state()["battery"], 30)
+
+            # Out-of-range / malformed calibration is rejected and leaves the estimate untouched
+            for bad_req in (
+                {"cmd": "usb-battery", "battery": 140},
+                {"cmd": "usb-battery", "battery": "abc"},
+                {"cmd": "usb-battery"},
+                {"cmd": "usb-battery", "battery": True},
+            ):
+                res_bad = daemon.handle_command(bad_req)
+                self.assertIn("between 0 and 100", res_bad["error"])
+                self.assertEqual(res_bad["battery"], 30)
+
+            # Calibrate to the real 55% at 20 minutes of cable time -> new anchor
+            res = daemon.handle_command({"cmd": "usb-battery", "battery": 55})
+            self.assertEqual(res["battery"], 55)
+            self.assertTrue(res["battery_estimated"])
+            self.assertEqual(res["usb_charge_anchor"], 55)
+            self.assertEqual(res["usb_charge_gain"], 0)
+            self.assertIsNone(res["error"])
+
+            # 10 more minutes of cable time advance the estimate from 55% (not from the old anchor)
+            usb_info["connected_duration_ms"] = 30 * 60_000
+            self._refresh(daemon, usb_info, [self._bt_dev()])
+            snap = daemon._snapshot_state()
+            self.assertEqual(snap["battery"], 65)
+            self.assertEqual(snap["usb_charge_anchor"], 55)
+            self.assertEqual(snap["usb_charge_gain"], 10)
+            self.assertEqual(snap["usb_charge_eta_minutes"], 55)
+
+    def test_model_js_battery_helpers_and_i18n_placeholders(self) -> None:
+        model_js = (ROOT_DIR / "Model.js").read_text(encoding="utf-8")
+        for fn in (
+            "function fmt(",
+            "function formatBattery(pct, estimated)",
+            "function barChargingLabel(",
+            "function formatLiveBattery(",
+            "function formatElapsedDuration(",
+            "function formatChargeEta(",
+            "function batteryProgressRatio(",
+        ):
+            self.assertIn(fn, model_js)
+        en = json.loads((ROOT_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
+        ar = json.loads((ROOT_DIR / "i18n" / "ar.json").read_text(encoding="utf-8"))
+        for key in (
+            "status.usb_estimated",
+            "status.usb_live",
+            "battery.full",
+            "battery.eta_min",
+            "battery.eta_hours",
+            "battery.eta_hm",
+            "battery.usb_est_detail",
+            "battery.usb_full_hint",
+            "battery.usb_gain_detail",
+        ):
+            self.assertIn(key, en)
+            self.assertIn(key, ar)
+            # Translations must keep the same %N placeholders so Model.fmt() can fill them
+            self.assertEqual(sorted(re.findall(r"%\d", en[key])), sorted(re.findall(r"%\d", ar[key])), key)
+        panel_qml = (ROOT_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn('cmd !== "usb-battery"', panel_qml)
+        self.assertIn("Model.barChargingLabel(", panel_qml)
+        self.assertIn("Model.formatLiveBattery(", panel_qml)
+        self.assertIn("Model.batteryProgressRatio(", panel_qml)
+        self.assertIn("id: liveChargeTimer", panel_qml)
+        self.assertIn(
+            "running: panel.opened && panel.usbConnected && panel.charging && !panel.usbChargeFull && daemonSock.connected",
+            panel_qml,
+        )
+        self.assertIn("!macChanged && !s.error && (Date.now() - panel.lastWriteMs) < 950", panel_qml)
+        self.assertEqual(
+            re.findall(r"^[^\n/]*\bproperty\s+\w+\s+\w+[^\n]*\bproperty\s+\w+", panel_qml, re.MULTILINE),
+            [],
+        )
+
+
+class TestSecurityAndResourceLeakHardening(unittest.TestCase):
+    @staticmethod
+    def _load_redmictl():
+        loader = importlib.machinery.SourceFileLoader("redmictl_sec", str(BIN_DIR / "redmictl"))
+        spec = importlib.util.spec_from_loader("redmictl_sec", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_runtime_socket_path_rejects_untrusted_xdg_runtime_dir(self) -> None:
+        import os
+        from unittest import mock
+
+        redmictl = self._load_redmictl()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_dir = root / "good"
+            good_dir.mkdir(mode=0o700)
+            os.chmod(good_dir, 0o700)
+
+            wide_dir = root / "wide"
+            wide_dir.mkdir(mode=0o755)
+            os.chmod(wide_dir, 0o777)
+
+            link_dir = root / "link"
+            os.symlink(good_dir, link_dir)
+
+            for mod in (redmid, redmictl):
+                with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(good_dir)}):
+                    self.assertEqual(mod.runtime_socket_path(), good_dir / "redmi-neo.sock")
+
+                for untrusted in (str(wide_dir), str(link_dir), "./relative-dir", "/tmp"):
+                    with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": untrusted}):
+                        resolved = mod.runtime_socket_path()
+                        self.assertNotEqual(resolved.parent, Path(untrusted))
+                        self.assertEqual(resolved.name, "redmi-neo.sock")
+
+    def test_config_hardening_rejects_dangling_symlink_fifo_oversized_and_corrupt_types(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "omarchy-redmi-neo"
+            cfg_dir.mkdir(mode=0o700)
+            cfg_path = cfg_dir / "config.json"
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                # 1. Dangling symlink must not be followed or overwritten
+                victim = Path(tmp) / "victim-target.json"
+                os.symlink(victim, cfg_path)
+                redmid.save_config({"anc": "anc"})
+                self.assertTrue(cfg_path.is_symlink())
+                self.assertFalse(victim.exists())
+                self.assertEqual(redmid.load_config(), {})
+                cfg_path.unlink()
+
+                # 2. FIFO must not block load_config()
+                os.mkfifo(cfg_path, 0o600)
+                self.assertEqual(redmid.load_config(), {})
+                cfg_path.unlink()
+
+                # 3. Oversized config file is rejected
+                cfg_path.write_bytes(b" " * (redmid.MAX_CONFIG_BYTES + 1024))
+                self.assertEqual(redmid.load_config(), {})
+                cfg_path.unlink()
+
+                # 4. Corrupt types and ANSI escapes in config never crash RedmiNeoDaemon.__init__
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "mac": "not-a-mac",
+                            "name": "\x1b[31mEvil\x9b0m\x07Headset",
+                            "anc": 99,
+                            "anc_level": ["deep"],
+                            "eq": {"bad": 1},
+                            "eq_bands": 123,
+                            "gestures": ["bad"],
+                            "last_battery": True,
+                            "usb_charge_session": {
+                                "serial": "abc\x1b[2J",
+                                "anchor_battery": True,
+                                "anchor_connected_ms": "bad",
+                                "anchor_wall": -10,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                daemon = redmid.RedmiNeoDaemon()
+                snap = daemon._snapshot_state()
+                self.assertEqual(snap["mac"], "")
+                self.assertEqual(snap["anc"], "off")
+                self.assertEqual(snap["eq"], "balanced")
+                self.assertEqual(snap["eq_bands"], [0] * 10)
+                self.assertEqual(snap["gestures"], redmid.DEFAULT_GESTURES)
+                self.assertIsNone(snap["battery"])
+                self.assertNotIn("\x1b", snap["name"])
+                self.assertNotIn("\x9b", snap["name"])
+                self.assertNotIn("\x07", snap["name"])
+
+    def test_pactl_sink_option_injection_and_device_ansi_stripping(self) -> None:
+        from unittest import mock
+
+        # C0, DEL, and C1 control sequences are stripped cleanly
+        cleaned = protocol.clean_device_string("REDMI\x1b[31m\x07 Neo\x7f\x9b2J\x9d", max_len=64)
+        self.assertEqual(cleaned, "REDMI[31m Neo2J")
+
+        # Malicious sink names starting with '-' or containing shell metachars are rejected
+        evil_sinks = (
+            "Sink #99\n"
+            "\tName: --server=unix:/tmp/evil\n"
+            "\tSample Specification: s24le 2ch 48000Hz\n"
+            "\tProperties:\n"
+            '\t\tdevice.vendor.id = "0x2717"\n'
+            '\t\tdevice.product.id = "0x50f0"\n'
+        )
+        parsed_evil = redmid._parse_pactl_usb_audio(evil_sinks)
+        self.assertIsNone(parsed_evil["sink_name"])
+
+        with mock.patch.object(redmid, "load_config", return_value={}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ), mock.patch.object(redmid, "_run_cmd", return_value=mock.Mock(returncode=0)) as mock_cmd:
+            daemon = redmid.RedmiNeoDaemon()
+            with daemon._lock:
+                daemon.state["usb_connected"] = True
+                daemon.state["usb_sink_name"] = "--server=evil"
+            daemon.handle_command({"cmd": "usb-volume", "volume": 50})
+            daemon.handle_command({"cmd": "usb-mute", "muted": True})
+            daemon.handle_command({"cmd": "usb-set-default"})
+            mock_cmd.assert_not_called()
+
+            # Valid sink name invokes pactl with explicit '--' separator before subcommand
+            valid_sink = "alsa_output.usb-Generic_REDMI_Headphones_Neo-00.analog-stereo"
+            with daemon._lock:
+                daemon.state["usb_sink_name"] = valid_sink
+            daemon.handle_command({"cmd": "usb-volume", "volume": 50})
+            daemon.handle_command({"cmd": "usb-mute", "muted": True})
+            daemon.handle_command({"cmd": "usb-set-default"})
+            called_argvs = [c.args[0] for c in mock_cmd.call_args_list]
+            self.assertEqual(
+                called_argvs,
+                [
+                    ["pactl", "--", "set-sink-volume", valid_sink, "50%"],
+                    ["pactl", "--", "set-sink-mute", valid_sink, "1"],
+                    ["pactl", "--", "set-default-sink", valid_sink],
+                ],
+            )
+
+        # USB sysfs & BlueZ device strings are sanitized and out-of-range Battery1 values ignored
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / "1-5"
+            dev.mkdir()
+            (dev / "idVendor").write_text("2717\n", encoding="utf-8")
+            (dev / "idProduct").write_text("50f0\n", encoding="utf-8")
+            (dev / "authorized").write_text("1\n", encoding="utf-8")
+            (dev / "product").write_text("REDMI\x1b[2J\x9bNeo\x07\n", encoding="utf-8")
+            (dev / "serial").write_text("SER\x00123\x7f\n", encoding="utf-8")
+            usb = redmid.query_usb_redmi_neo(sysfs_usb_root=Path(tmp))
+            assert usb is not None
+            self.assertNotIn("\x1b", usb["product"])
+            self.assertNotIn("\x9b", usb["product"])
+            self.assertNotIn("\x07", usb["product"])
+            self.assertEqual(usb["serial"], "SER123")
+
+        fake_bus = mock.Mock()
+        fake_bus.call_blocking.return_value = {
+            "/org/bluez/hci0/dev_bad": {
+                "org.bluez.Device1": {"Address": "NOT-A-MAC", "Name": "Bad"},
+            },
+            "/org/bluez/hci0/dev_good": {
+                "org.bluez.Device1": {
+                    "Address": "A0:90:B5:F8:E2:A7",
+                    "Name": "REDMI\x1b[31m Neo\x9b0m",
+                    "Alias": "Alias\x07\x7f",
+                    "Connected": True,
+                    "Paired": True,
+                    "UUIDs": [],
+                },
+                "org.bluez.Battery1": {"Percentage": 250},
+            },
+        }
+        with mock.patch.object(redmid, "dbus", object()), mock.patch.object(
+            redmid, "_get_system_bus", return_value=fake_bus
+        ):
+            devs = redmid.query_bluez_devices()
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0]["mac"], "A0:90:B5:F8:E2:A7")
+        self.assertNotIn("\x1b", devs[0]["name"])
+        self.assertNotIn("\x9b", devs[0]["name"])
+        self.assertNotIn("\x07", devs[0]["alias"])
+        self.assertIsNone(devs[0]["bluez_battery"])
+
+    def test_ipc_rejects_nan_infinity_bool_oversized_lines_and_invalid_gen(self) -> None:
+        from unittest import mock
+
+        redmictl = self._load_redmictl()
+
+        # Protocol math rejects bool / NaN / Infinity
+        est_bool = protocol.estimate_usb_charging(True, 60_000, "300mA")  # type: ignore[arg-type]
+        self.assertIsNone(est_bool["battery"])
+        self.assertIsNone(est_bool["usb_charge_anchor"])
+        for bad in (float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError):
+                protocol.soc_to_charge_minutes(bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                protocol.charge_minutes_to_soc(bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                protocol.encode_eq_gain_byte(bad)  # type: ignore[arg-type]
+
+        # CLI rejects non-finite numbers and malicious --sink
+        for bad_argv in (
+            ["usb-volume", "nan"],
+            ["usb-volume", "inf"],
+            ["usb-battery", "nan"],
+            ["eq-bands", "1,nan,0"],
+            ["--sink", "--evil", "usb-mute"],
+        ):
+            with self.assertRaises(ValueError):
+                redmictl.build_command_from_argv(bad_argv)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            redmid, "load_config", return_value={}
+        ), mock.patch.object(redmid, "save_config", return_value=None), mock.patch.object(
+            redmid, "_run_cmd"
+        ) as mock_cmd:
+            daemon = redmid.RedmiNeoDaemon()
+            _session, _auth, sent_frames, _fake_sock = _bind_mock_rcsp_session(daemon)
+            with daemon._lock:
+                daemon.state["usb_connected"] = True
+                daemon.state["usb_sink_name"] = "alsa_output.usb-Redmi-00"
+
+            # Direct handle_command rejects NaN/Inf/bool cleanly
+            for bad_vol in (float("nan"), float("inf"), True, None, "nope"):
+                r = daemon.handle_command({"cmd": "usb-volume", "volume": bad_vol})
+                self.assertIn("finite number", str(r.get("error") or ""))
+            for bad_band in (float("nan"), float("-inf"), True, "x"):
+                r = daemon.handle_command({"cmd": "eq-bands", "bands": [bad_band] + [0] * 9})
+                self.assertIn("finite numbers", str(r.get("error") or ""))
+            mock_cmd.assert_not_called()
+            self.assertEqual(len(sent_frames), 0)
+
+            # Over real Unix socket: NaN JSON, oversized unterminated line, and invalid/valid gen
+            sock_path = Path(tmp) / "ipc-sec.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(8)
+
+            def _roundtrip(raw_bytes: bytes) -> dict[str, object]:
+                def _serve() -> None:
+                    c, _ = srv.accept()
+                    redmid._handle_client(c, daemon)
+
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(3.0)
+                cli.connect(str(sock_path))
+                try:
+                    cli.sendall(raw_bytes)
+                    cli.shutdown(socket.SHUT_WR)
+                    data = b""
+                    while True:
+                        chunk = cli.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    return json.loads(data.decode("utf-8").splitlines()[0])
+                finally:
+                    cli.close()
+                    t.join(timeout=2.0)
+
+            try:
+                with mock.patch.object(daemon, "refresh_bluez"):
+                    # Non-RFC-8259 NaN rejected at JSON parse layer
+                    res_nan = _roundtrip(b'{"cmd":"usb-volume","volume":NaN}\n')
+                    self.assertIn("error", res_nan)
+
+                    # Oversized unterminated request rejected cleanly
+                    res_big = _roundtrip(b" " * redmid.MAX_IPC_LINE_BYTES)
+                    self.assertIn("maximum line size", str(res_big.get("error") or ""))
+
+                    # Invalid gen values are NOT echoed
+                    for bad_gen in ("evil", True, -1, 10**20):
+                        res_bad_gen = _roundtrip(
+                            (json.dumps({"cmd": "state", "gen": bad_gen}) + "\n").encode("utf-8")
+                        )
+                        self.assertNotIn("gen", res_bad_gen)
+
+                    # Valid integer gen IS echoed
+                    res_ok_gen = _roundtrip(b'{"cmd":"state","gen":42}\n')
+                    self.assertEqual(res_ok_gen.get("gen"), 42)
+            finally:
+                srv.close()
+
+    def test_stalled_subscriber_eviction_closes_socket_and_shutdown_closes_all(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(redmid, "load_config", return_value={}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+
+            # 1. Stalled subscriber whose peer never drains its recv buffer gets evicted and closed
+            srv_sock, peer_sock = socket.socketpair()
+            try:
+                srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                peer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                sub = redmid._ClientSubscriber(srv_sock)
+                sub.SEND_DEADLINE_SEC = 0.08
+                daemon.add_subscriber(sub)
+
+                # Fill the socket buffers until non-blocking send hits EAGAIN
+                msg_dontwait = getattr(socket, "MSG_DONTWAIT", 0)
+                filler = b"X" * 4096
+                for _ in range(256):
+                    try:
+                        srv_sock.send(filler, msg_dontwait)
+                    except BlockingIOError:
+                        break
+
+                t0 = redmid.time.monotonic()
+                daemon._notify_subscribers(force=True)
+                elapsed = redmid.time.monotonic() - t0
+                self.assertLess(elapsed, 1.0)
+                self.assertFalse(daemon.has_subscribers())
+                self.assertEqual(srv_sock.fileno(), -1)
+            finally:
+                try:
+                    peer_sock.close()
+                except Exception:
+                    pass
+                try:
+                    srv_sock.close()
+                except Exception:
+                    pass
+
+            # 2. close_all_subscribers() closes every active subscriber socket on daemon shutdown
+            pairs = [socket.socketpair(), socket.socketpair()]
+            try:
+                for s_srv, _s_peer in pairs:
+                    daemon.add_subscriber(redmid._ClientSubscriber(s_srv))
+                self.assertTrue(daemon.has_subscribers())
+                daemon.close_all_subscribers()
+                self.assertFalse(daemon.has_subscribers())
+                for s_srv, _s_peer in pairs:
+                    self.assertEqual(s_srv.fileno(), -1)
+            finally:
+                for s_srv, s_peer in pairs:
+                    for s in (s_srv, s_peer):
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+
+    def test_sdp_rejects_short_uuid_invalid_mac_and_pending_reads_hard_cap(self) -> None:
+        from unittest import mock
+
+        # Invalid MAC and non-16-byte UUID never invoke libbt C functions
+        fake_bt = mock.Mock()
+        self.assertIsNone(redmid.sdp_find_rfcomm_channel("not-a-mac", protocol.UUID_MIUI_SPP, libbt=fake_bt))
+        self.assertIsNone(redmid.sdp_find_rfcomm_channel("A0:90:B5:F8:E2:A7", "0011", libbt=fake_bt))
+        self.assertIsNone(redmid.sdp_find_rfcomm_channel("A0:90:B5:F8:E2:A7", "zzzz", libbt=fake_bt))
+        fake_bt.sdp_connect.assert_not_called()
+        fake_bt.sdp_uuid128_create.assert_not_called()
+
+        # bluez_connect_device rejects invalid MAC before invoking D-Bus or bluetoothctl
+        with mock.patch.object(redmid, "_run_cmd") as mock_cmd:
+            ok, err = redmid.bluez_connect_device("--evil", True)
+            self.assertFalse(ok)
+            self.assertIn("Invalid Bluetooth MAC", str(err))
+            mock_cmd.assert_not_called()
+
+        # Stream parsers cap massive single chunks before extending internal buffer
+        rcsp_p = protocol.RcspStreamParser()
+        rcsp_p.feed(b"\xAA" * 100_000)
+        self.assertLessEqual(len(rcsp_p._buf), protocol.RcspStreamParser.MAX_BUFFER_BYTES)
+
+        fp_p = protocol.FastPairStreamParser()
+        fp_p.feed(b"\xBB" * 100_000)
+        self.assertLessEqual(len(fp_p._buf), protocol.FastPairStreamParser.MAX_BUFFER_BYTES)
+
+        # _pending_reads stays hard-capped at 64 and _mark_write_seq clears recycled seq entries
+        with mock.patch.object(redmid, "load_config", return_value={}), mock.patch.object(
+            redmid, "save_config", return_value=None
+        ):
+            daemon = redmid.RedmiNeoDaemon()
+            session, _auth, _sent, _sock = _bind_mock_rcsp_session(daemon)
+            for _ in range(100):
+                self.assertTrue(daemon._send_read(session, protocol.build_get_config, protocol.CFG_ADAPTIVE_ANC))
+            self.assertLessEqual(len(daemon._pending_reads), 64)
+
+            next_seq = daemon._seq
+            daemon._pending_reads[(session.epoch, next_seq)] = redmid.time.monotonic()
+            written_seq = daemon._mark_write_seq()
+            self.assertEqual(written_seq, next_seq)
+            self.assertNotIn((session.epoch, next_seq), daemon._pending_reads)
 
 
 if __name__ == "__main__":

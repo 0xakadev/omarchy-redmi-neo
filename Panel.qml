@@ -24,8 +24,18 @@ Panel {
   property string saleModel: "M2546E1"
   property string firmware: ""
   property int battery: -1
+  property real batteryPrecise: -1
   property bool charging: false
   property string batterySource: ""
+  property bool batteryEstimated: false
+  property int usbChargeAnchor: -1
+  property int usbChargeGain: -1
+  property real usbChargeGainPrecise: -1
+  property int usbChargeMinutes: -1
+  property int usbChargeSeconds: -1
+  property int usbChargeEtaMinutes: -1
+  property bool usbChargeFull: false
+  readonly property real openPanelIndicatorWidth: barBtn.labelText !== "" && !barBtn.vertical ? barBtn.paintedContentWidth : 0
   property int batteryLeft: -1
   property int batteryRight: -1
   property int batteryCase: -1
@@ -75,8 +85,8 @@ Panel {
   property var ctlQueue: []
 
   readonly property string ctlBin: Qt.resolvedUrl("bin/redmictl").toString().replace(/^file:\/\//, "")
-  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || ""
-  readonly property string sockPath: runtimeDir !== "" ? (runtimeDir + "/redmi-neo.sock") : ""
+  readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || "").trim().replace(/\/+$/, "")
+  readonly property string sockPath: runtimeDir.startsWith("/") ? (runtimeDir + "/redmi-neo.sock") : ""
   readonly property color fgColor: bar ? bar.foreground : Commons.Color.foreground
   readonly property color accColor: Commons.Color.accent
   readonly property color urgColor: bar ? bar.urgent : Commons.Color.urgent
@@ -231,8 +241,17 @@ Panel {
     panel.firmware = s.firmware ? Model.neutralizeMarkup(s.firmware) : "";
 
     panel.battery = (s.battery !== null && s.battery !== undefined) ? Number(s.battery) : -1;
+    panel.batteryPrecise = (s.battery_precise !== null && s.battery_precise !== undefined) ? Number(s.battery_precise) : -1;
     panel.charging = Boolean(s.charging);
     panel.batterySource = Model.neutralizeMarkup(s.battery_source || "");
+    panel.batteryEstimated = Boolean(s.battery_estimated);
+    panel.usbChargeAnchor = (s.usb_charge_anchor !== null && s.usb_charge_anchor !== undefined) ? Number(s.usb_charge_anchor) : -1;
+    panel.usbChargeGain = (s.usb_charge_gain !== null && s.usb_charge_gain !== undefined) ? Number(s.usb_charge_gain) : -1;
+    panel.usbChargeGainPrecise = (s.usb_charge_gain_precise !== null && s.usb_charge_gain_precise !== undefined) ? Number(s.usb_charge_gain_precise) : -1;
+    panel.usbChargeMinutes = (s.usb_charge_minutes !== null && s.usb_charge_minutes !== undefined) ? Number(s.usb_charge_minutes) : -1;
+    panel.usbChargeSeconds = (s.usb_charge_seconds !== null && s.usb_charge_seconds !== undefined) ? Number(s.usb_charge_seconds) : -1;
+    panel.usbChargeEtaMinutes = (s.usb_charge_eta_minutes !== null && s.usb_charge_eta_minutes !== undefined) ? Number(s.usb_charge_eta_minutes) : -1;
+    panel.usbChargeFull = Boolean(s.usb_charge_full);
     panel.batteryLeft = (s.battery_left !== null && s.battery_left !== undefined) ? Number(s.battery_left) : -1;
     panel.batteryRight = (s.battery_right !== null && s.battery_right !== undefined) ? Number(s.battery_right) : -1;
     panel.batteryCase = (s.battery_case !== null && s.battery_case !== undefined) ? Number(s.battery_case) : -1;
@@ -319,7 +338,7 @@ Panel {
       var macChanged = (s.mac !== undefined) && (incomingMac !== panel.targetMac);
       if (s.gen !== undefined) {
         if (!macChanged && Number(s.gen) < panel.writeGen) return;
-      } else if (!macChanged && (Date.now() - panel.lastWriteMs) < 950) {
+      } else if (!macChanged && !s.error && (Date.now() - panel.lastWriteMs) < 950) {
         return;
       }
       applyParsedState(s);
@@ -333,7 +352,7 @@ Panel {
   }
 
   function _requiresHeadsetMac(cmd) {
-    return cmd !== "state" && cmd !== "scan" && cmd !== "poll" && !panel._isUsbSinkCmd(cmd);
+    return cmd !== "state" && cmd !== "scan" && cmd !== "poll" && cmd !== "usb-battery" && !panel._isUsbSinkCmd(cmd);
   }
 
   function _sameReqTarget(a, b) {
@@ -663,6 +682,21 @@ Panel {
     onTriggered: panel.ensureDaemonConnection()
   }
 
+  function refreshLiveCharge() {
+    if (panel.sockPath !== "" && daemonSock.connected) {
+      daemonSock.write("{\"cmd\":\"state\",\"live_charge\":true}\n");
+      daemonSock.flush();
+    }
+  }
+
+  Timer {
+    id: liveChargeTimer
+    interval: 1000
+    repeat: true
+    running: panel.opened && panel.usbConnected && panel.charging && !panel.usbChargeFull && daemonSock.connected
+    onTriggered: panel.refreshLiveCharge()
+  }
+
   ShellIpc {
     target: "0xakadev.redmi-neo.anc"
     function set(mode: string): void {
@@ -683,8 +717,9 @@ Panel {
     bar: panel.bar
     active: panel.opened || panel.connected
     text: Model.barIcon(panel.connected, panel.anc, panel.finding, panel.usbConnected, panel.bluetoothConnected)
-    labelText: (panel.charging && !barBtn.vertical) ? "󰂄" : ""
-    slotSize: Style.bar.iconSlot * (labelText !== "" ? 1.65 : 1)
+    labelText: !barBtn.vertical
+      ? Model.barChargingLabel(panel.charging, panel.battery, panel.usbConnected, panel.usbChargeGain)
+      : ""
     tooltipText: {
       var parts = [
         Model.connectionStatusLabel(
@@ -695,8 +730,17 @@ Panel {
           panel.bluetoothConnected
         )
       ];
-      if (panel.charging) parts.push(panel.tr("battery.charging"));
-      if (panel.battery >= 0) parts.push(Model.formatBattery(panel.battery));
+      if (panel.charging) {
+        parts.push(panel.usbChargeFull ? panel.tr("battery.full") : panel.tr("battery.charging"));
+      }
+      if (panel.battery >= 0) {
+        parts.push(Model.formatBattery(panel.battery, panel.batteryEstimated));
+      } else if (panel.usbConnected && panel.usbChargeGain > 0) {
+        parts.push("+" + panel.usbChargeGain + "%");
+      }
+      if (panel.usbConnected && panel.usbChargeEtaMinutes > 0) {
+        parts.push(Model.formatChargeEta(panel.tr, panel.usbChargeEtaMinutes));
+      }
       if (panel.connected && panel.codec !== "") parts.push(panel.codec);
       return Model.neutralizeMarkup(panel.deviceName + " — " + parts.join(" · "));
     }
@@ -1080,10 +1124,10 @@ Panel {
             textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
             text: Model.neutralizeMarkup(
-              (panel.usbConnected && !panel.rcspConnected)
-                ? (panel.tr("battery.headset") + "  " + panel.tr("battery.charging"))
-                : (panel.battery >= 0
-                    ? (panel.tr("battery.headset") + "  " + Model.formatBattery(panel.battery))
+              panel.battery >= 0
+                ? (panel.tr("battery.headset") + "  " + Model.formatLiveBattery(panel.battery, panel.batteryPrecise, panel.charging, panel.batteryEstimated))
+                : ((panel.usbConnected && panel.usbChargeGain > 0)
+                    ? (panel.tr("battery.headset") + "  " + panel.tr("battery.charging") + " (+" + panel.usbChargeGain + "%)")
                     : (panel.tr("battery.headset") + "  " + panel.tr("battery.charging")))
             )
             color: panel.fgColor
@@ -1097,17 +1141,21 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             visible: panel.charging || !panel.connected || panel.rcspConnected || panel.usbConnected
             text: Model.neutralizeMarkup(
-              (panel.usbConnected && !panel.rcspConnected)
-                ? (panel.battery >= 0
-                    ? ("· " + panel.tr("battery.last_bt") + ": " + Model.formatBattery(panel.battery))
-                    : ("· " + panel.tr("status.usb_short")))
+              panel.usbConnected
+                ? ((panel.usbChargeFull || panel.battery >= 100)
+                    ? ("· " + panel.tr("battery.full"))
+                    : (panel.batteryEstimated
+                        ? ("· " + panel.tr("battery.charging") + " · " + panel.tr("status.usb_estimated"))
+                        : (panel.battery >= 0
+                            ? ("· " + panel.tr("battery.charging") + " · " + (panel.rcspConnected ? panel.tr("status.rcsp_live") : panel.tr("status.usb_live")))
+                            : ("· " + panel.tr("status.usb_short")))))
                 : (panel.charging
                     ? ("· " + panel.tr("battery.charging"))
                     : (!panel.connected
-                        ? ("· " + panel.tr("status.beacon"))
+                        ? ("· " + (panel.batteryEstimated ? panel.tr("status.cached") : panel.tr("status.beacon")))
                         : (panel.rcspConnected ? ("· " + panel.tr("status.rcsp_live")) : "")))
             )
-            color: (panel.charging && !(panel.usbConnected && !panel.rcspConnected)) ? panel.accColor : panel.dimColor
+            color: (panel.charging && !(panel.usbConnected && panel.battery < 0)) ? panel.accColor : panel.dimColor
             font.family: panel.fontFam
             font.pixelSize: Style.font.caption
           }
@@ -1121,17 +1169,15 @@ Panel {
           color: Qt.rgba(panel.fgColor.r, panel.fgColor.g, panel.fgColor.b, 0.14)
 
           Rectangle {
-            width: parent.width * (
-              (panel.usbConnected && !panel.rcspConnected) || panel.battery < 0
-                ? 1.0
-                : Math.max(0, Math.min(1, panel.battery / 100.0))
+            width: parent.width * Model.batteryProgressRatio(
+              panel.battery, panel.usbConnected, panel.rcspConnected, panel.usbChargeGain, panel.batteryPrecise
             )
             height: parent.height
             radius: parent.radius
             color: (panel.battery >= 0 && panel.battery <= 15 && !panel.charging)
               ? panel.urgColor
               : panel.accColor
-            opacity: ((panel.usbConnected && !panel.rcspConnected) || panel.battery < 0) ? 0.72 : 1.0
+            opacity: (panel.battery < 0 && panel.usbConnected) ? 0.72 : (panel.batteryEstimated ? 0.88 : 1.0)
 
             Behavior on width {
               NumberAnimation {
@@ -1144,12 +1190,26 @@ Panel {
 
         Text {
           textFormat: Text.PlainText
-          visible: panel.usbConnected && !panel.rcspConnected
+          visible: panel.usbConnected && (!panel.rcspConnected || panel.usbChargeEtaMinutes >= 0)
           width: parent.width
           text: Model.neutralizeMarkup(
-            panel.battery >= 0
-              ? panel.tr("battery.usb_cached_hint")
-              : panel.tr("battery.usb_unknown_hint")
+            (panel.battery >= 0 && !panel.batteryEstimated)
+              ? ((panel.usbChargeFull || panel.battery >= 100)
+                  ? panel.tr("battery.full")
+                  : Model.formatChargeEta(panel.tr, panel.usbChargeEtaMinutes))
+              : (panel.battery >= 0
+                  ? ((panel.usbChargeFull || panel.battery >= 100)
+                      ? panel.tr("battery.usb_full_hint")
+                      : Model.fmt(
+                          panel.tr("battery.usb_est_detail"),
+                          panel.usbChargeAnchor >= 0 ? panel.usbChargeAnchor : panel.battery,
+                          panel.usbChargeGainPrecise >= 0 ? panel.usbChargeGainPrecise.toFixed(1) : Math.max(0, panel.usbChargeGain),
+                          [Model.formatElapsedDuration(panel.usbChargeSeconds), Model.formatChargeEta(panel.tr, panel.usbChargeEtaMinutes)]
+                            .filter(function(x) { return x !== ""; })
+                            .join(" · ")))
+                  : (panel.usbChargeMinutes > 0
+                      ? Model.fmt(panel.tr("battery.usb_gain_detail"), Math.max(0, panel.usbChargeGain), panel.usbChargeMinutes)
+                      : panel.tr("battery.usb_unknown_hint")))
           )
           color: panel.dimColor
           font.family: panel.fontFam

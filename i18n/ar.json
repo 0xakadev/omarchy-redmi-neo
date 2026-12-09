@@ -78,5 +78,14 @@
   "cycle.anc_trans": "عزل / شفافية",
   "cycle.anc_off": "عزل / إيقاف",
   "cycle.trans_off": "شفافية / إيقاف",
+  "status.usb_estimated": "تقدير USB-C",
+  "status.usb_live": "مباشر USB-C",
+  "battery.full": "مكتمل",
+  "battery.eta_min": "~%1 د للاكتمال",
+  "battery.eta_hours": "~%1 س للاكتمال",
+  "battery.eta_hm": "~%1 س %2 د للاكتمال",
+  "battery.usb_est_detail": "من %1% (+%2%) · %3",
+  "battery.usb_full_hint": "اكتمل الشحن (~100%) عبر USB-C · اتصل بالبلوتوث للتحقق",
+  "battery.usb_gain_detail": "تم شحن +%1% (%2 د عبر USB-C) · اتصل بالبلوتوث مرة للمعايرة",
   "footer.Model": "طراز M2546E1"
 }

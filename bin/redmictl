@@ -30,6 +30,7 @@ Commands:
   redmictl usb-volume <0..100>
   redmictl usb-mute [on|off]
   redmictl usb-set-default
+  redmictl usb-battery <0..100>
   redmictl use <MAC>
   redmictl scan
   redmictl watch
@@ -39,53 +40,119 @@ Commands:
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
 import socket
+import stat
+import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
 sys.dont_write_bytecode = True
 
+MAX_IPC_RESPONSE_BYTES = 262_144
 _MAC_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$")
+_SINK_NAME_RE = re.compile(r"^[A-Za-z0-9_@][A-Za-z0-9_.:@+-]{0,255}$")
+
+
+def _is_secure_private_dir(path: Path) -> bool:
+    """Returns True iff `path` is an existing absolute non-symlink directory owned by UID with mode 0700."""
+    if not path.is_absolute():
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(st.st_mode)
+        and stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.getuid()
+        and (st.st_mode & 0o077) == 0
+    )
+
+
+def _safe_mkdir(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Refusing non-directory or symlink path: {path}")
+    if st.st_uid != os.getuid():
+        raise RuntimeError(f"Refusing directory owned by another UID: {path}")
+    if (st.st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
 
 
 def runtime_socket_path() -> Path:
+    uid = os.getuid()
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    base = Path(xdg) if xdg else Path(f"/run/user/{os.getuid()}")
-    return base / "redmi-neo.sock"
+    if xdg:
+        cand = Path(xdg)
+        if _is_secure_private_dir(cand):
+            return cand / "redmi-neo.sock"
+    run_dir = Path(f"/run/user/{uid}")
+    if _is_secure_private_dir(run_dir):
+        return run_dir / "redmi-neo.sock"
+    fallback = Path.home() / ".cache" / f"omarchy-redmi-neo-{uid}"
+    _safe_mkdir(fallback)
+    return fallback / "redmi-neo.sock"
+
+
+def verify_peer_uid(conn: socket.socket) -> bool:
+    """Verifies via SO_PEERCRED that the daemon socket belongs to the same Unix UID."""
+    try:
+        so_peercred = getattr(socket, "SO_PEERCRED", 17)
+        creds = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        return uid == os.getuid()
+    except Exception:
+        return False
 
 
 def ensure_daemon_running(sock_path: Path) -> None:
     daemon_bin = Path(__file__).resolve().parent / "redmid"
     py_exe = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
-    subprocess.Popen(
+    proc = subprocess.Popen(
         [py_exe, str(daemon_bin)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline:
-        if sock_path.exists():
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            proc.poll()
             try:
-                s.settimeout(0.3)
-                s.connect(str(sock_path))
-                s.close()
-                return
+                st = os.lstat(sock_path)
+                is_sock = stat.S_ISSOCK(st.st_mode)
             except OSError:
-                pass
-            finally:
+                is_sock = False
+            if is_sock:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
-                    s.close()
-                except Exception:
+                    s.settimeout(0.3)
+                    s.connect(str(sock_path))
+                    if verify_peer_uid(s):
+                        return
+                except OSError:
                     pass
-        time.sleep(0.025)
+                finally:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            time.sleep(0.025)
+    finally:
+        if proc.poll() is None:
+            threading.Thread(target=proc.wait, daemon=True, name="redmid-reaper").start()
 
 
 def send_request(req: dict[str, Any], timeout: float = 14.0) -> dict[str, Any]:
@@ -95,19 +162,25 @@ def send_request(req: dict[str, Any], timeout: float = 14.0) -> dict[str, Any]:
         try:
             s.settimeout(timeout)
             s.connect(str(sock_path))
-            payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+            if not verify_peer_uid(s):
+                return {"connected": False, "error": "Daemon socket peer UID mismatch"}
+            payload = (json.dumps(req, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
             s.sendall(payload)
-            chunks: list[bytes] = []
-            while True:
-                buf = s.recv(4096)
-                if not buf:
+            buf = bytearray()
+            has_newline = False
+            while len(buf) < MAX_IPC_RESPONSE_BYTES:
+                chunk = s.recv(min(4096, MAX_IPC_RESPONSE_BYTES - len(buf)))
+                if not chunk:
                     break
-                chunks.append(buf)
-                if b"\n" in buf:
+                buf.extend(chunk)
+                if b"\n" in chunk:
+                    has_newline = True
                     break
-            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-            if raw:
-                return json.loads(raw.splitlines()[0])
+            if not has_newline and len(buf) >= MAX_IPC_RESPONSE_BYTES:
+                return {"error": "Daemon response exceeded maximum size"}
+            first_line = bytes(buf).partition(b"\n")[0].decode("utf-8", errors="replace").strip()
+            if first_line:
+                return json.loads(first_line)
             return {"error": "Empty response from redmid"}
         except OSError as exc:
             if attempt == 0:
@@ -130,6 +203,14 @@ def stream_watch() -> int:
         try:
             s.settimeout(5.0)
             s.connect(str(sock_path))
+            if not verify_peer_uid(s):
+                print(
+                    json.dumps(
+                        {"connected": False, "error": "Daemon socket peer UID mismatch"},
+                        separators=(",", ":"),
+                    )
+                )
+                return 1
             s.settimeout(None)
             s.sendall(b'{"cmd":"subscribe"}\n')
             buf = bytearray()
@@ -138,6 +219,14 @@ def stream_watch() -> int:
                 if not chunk:
                     return 0
                 buf.extend(chunk)
+                if len(buf) > MAX_IPC_RESPONSE_BYTES:
+                    print(
+                        json.dumps(
+                            {"connected": False, "error": "Daemon stream line exceeded maximum size"},
+                            separators=(",", ":"),
+                        )
+                    )
+                    return 1
                 while True:
                     nl = buf.find(b"\n")
                     if nl < 0:
@@ -160,6 +249,16 @@ def stream_watch() -> int:
             except Exception:
                 pass
     return 1
+
+
+def _parse_finite_float_str(raw: str, err_msg: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(err_msg) from exc
+    if not math.isfinite(val):
+        raise ValueError(err_msg)
+    return val
 
 
 def _parse_bool(val: str) -> bool:
@@ -193,7 +292,10 @@ def _parse_leading_options(argv: list[str]) -> tuple[str | None, str | None, lis
         if low == "--sink":
             if idx + 1 >= len(argv) or not argv[idx + 1].strip():
                 raise ValueError("Missing sink name for '--sink'")
-            expected_sink = argv[idx + 1].strip()
+            sink_val = argv[idx + 1].strip()
+            if not _SINK_NAME_RE.match(sink_val):
+                raise ValueError(f"Invalid USB audio sink name: {sink_val}")
+            expected_sink = sink_val
             idx += 2
             continue
         if low.startswith("--sink="):
@@ -201,6 +303,8 @@ def _parse_leading_options(argv: list[str]) -> tuple[str | None, str | None, lis
             sink_val = raw_val.strip()
             if not sink_val:
                 raise ValueError("Missing sink name for '--sink='")
+            if not _SINK_NAME_RE.match(sink_val):
+                raise ValueError(f"Invalid USB audio sink name: {sink_val}")
             expected_sink = sink_val
             idx += 1
             continue
@@ -232,11 +336,28 @@ def build_command_from_argv(argv: list[str]) -> dict[str, Any]:
     if cmd == "usb-volume":
         if len(rest) < 2:
             raise ValueError("Missing volume percentage for 'usb-volume'")
-        try:
-            vol = int(round(float(rest[1])))
-        except ValueError as exc:
-            raise ValueError(f"Invalid USB volume '{rest[1]}': expected a number 0..100") from exc
+        vol = int(
+            round(
+                _parse_finite_float_str(
+                    rest[1], f"Invalid USB volume '{rest[1]}': expected a number 0..100"
+                )
+            )
+        )
         return _attach_identity({"cmd": "usb-volume", "volume": vol})
+
+    if cmd == "usb-battery":
+        if len(rest) < 2:
+            raise ValueError("Missing battery percentage (0..100) for 'usb-battery'")
+        pct = int(
+            round(
+                _parse_finite_float_str(
+                    rest[1], f"Invalid battery percentage '{rest[1]}': expected 0..100"
+                )
+            )
+        )
+        if pct < 0 or pct > 100:
+            raise ValueError(f"Battery percentage out of range ({pct}): expected 0..100")
+        return _attach_identity({"cmd": "usb-battery", "battery": pct})
 
     if cmd == "usb-mute":
         if len(rest) >= 2:
@@ -284,10 +405,16 @@ def build_command_from_argv(argv: list[str]) -> dict[str, Any]:
         parts = [p for p in raw_arg.split() if p]
         if not parts:
             raise ValueError("Missing band gains for 'eq-bands'")
-        try:
-            bands = [int(round(float(x))) for x in parts[:10]]
-        except ValueError as exc:
-            raise ValueError("Invalid EQ band gain; expected numbers between -6 and 6") from exc
+        bands = [
+            int(
+                round(
+                    _parse_finite_float_str(
+                        x, "Invalid EQ band gain; expected numbers between -6 and 6"
+                    )
+                )
+            )
+            for x in parts[:10]
+        ]
         while len(bands) < 10:
             bands.append(0)
         return _attach_identity({"cmd": "eq-bands", "bands": bands})
@@ -330,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": str(exc)}, separators=(",", ":")))
         return 2
     resp = send_request(req)
-    print(json.dumps(resp, separators=(",", ":")))
+    print(json.dumps(resp, separators=(",", ":"), allow_nan=False))
     return 0
 
 

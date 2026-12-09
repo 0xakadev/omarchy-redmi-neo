@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import math
 import os
+import re
 import struct
 from typing import Any, Callable
 
@@ -326,11 +328,20 @@ _VID_PID_BE = struct.Struct(">HH")
 _FASTPAIR_RING_STRUCT = struct.Struct(">BBHBB")
 
 
-def _clean_device_string(raw: bytes, max_len: int = 128) -> str:
-    """Decodes an untrusted device string, stripping control chars and bounding length."""
-    text = raw.decode("utf-8", errors="ignore")
-    cleaned = "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
-    return cleaned[:max_len]
+def clean_device_string(raw: bytes | str, max_len: int = 128) -> str:
+    """Decodes an untrusted device string, stripping C0/DEL/C1 control chars and bounding length."""
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8", errors="ignore")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return ""
+    limit = max(0, int(max_len))
+    cleaned = "".join(ch for ch in text if 0x20 <= ord(ch) <= 0x7E or ord(ch) >= 0xA0).strip()
+    return cleaned[:limit]
+
+
+_clean_device_string = clean_device_string
 
 
 @dataclass(slots=True, frozen=True)
@@ -407,6 +418,8 @@ class RcspStreamParser:
         self._buf = bytearray()
 
     def feed(self, data: bytes) -> list[RcspPacket]:
+        if len(data) > self.MAX_BUFFER_BYTES:
+            data = data[-self.MAX_BUFFER_BYTES:]
         self._buf.extend(data)
         if len(self._buf) > self.MAX_BUFFER_BYTES:
             del self._buf[: -2056]
@@ -608,8 +621,13 @@ def build_set_eq_preset(seq: int, preset: str) -> bytes:
     return build_set_config(seq, CFG_EQ_PRESET, bytes([EQ_PRESET_TO_BYTE[preset]]))
 
 
-def encode_eq_gain_byte(gain_db: int) -> int:
-    gain = max(EQ_GAIN_MIN, min(EQ_GAIN_MAX, int(round(gain_db))))
+def encode_eq_gain_byte(gain_db: int | float) -> int:
+    if isinstance(gain_db, bool):
+        raise ValueError("EQ gain must be a finite number")
+    val = float(gain_db)
+    if not math.isfinite(val):
+        raise ValueError("EQ gain must be a finite number")
+    gain = max(EQ_GAIN_MIN, min(EQ_GAIN_MAX, int(round(val))))
     return gain if gain >= 0 else (128 - gain)
 
 
@@ -931,6 +949,8 @@ class FastPairStreamParser:
         self._buf = bytearray()
 
     def feed(self, data: bytes) -> dict[str, Any]:
+        if len(data) > self.MAX_BUFFER_BYTES:
+            data = data[-self.MAX_BUFFER_BYTES:]
         self._buf.extend(data)
         if len(self._buf) > self.MAX_BUFFER_BYTES:
             del self._buf[:-516]
@@ -974,6 +994,8 @@ def parse_manufacturer_data(mfg_data: dict[int, bytes]) -> dict[str, Any]:
         pid = (raw_xiaomi[3] << 8) | raw_xiaomi[4]
         result["vid"] = "2717"
         result["pid"] = f"{pid:04x}"
+        if len(raw_xiaomi) >= 9:
+            result["mac_tail"] = ":".join(f"{b:02X}" for b in raw_xiaomi[5:9])
 
     # 0xFFFF Xiaomi Fast Pair / BLE status beacon:
     # e.g. 16 01 3a 88 0e 04 32 7f 7f d2 e3 90 a0 b5 a7 e2 f8 d5 ...
@@ -986,3 +1008,161 @@ def parse_manufacturer_data(mfg_data: dict[int, bytes]) -> dict[str, Any]:
             result["battery_from_beacon"] = True
 
     return result
+
+
+# ── USB-C Li-Ion CC/CV Charging Curve (REDMI Headphones Neo M2546E1: 600 mAh, 300 mA / 0.5C) ──
+
+BATTERY_CAPACITY_MAH = 600
+USB_DEFAULT_MAX_POWER_MA = 300
+USB_CC_END_SOC = 80.0
+USB_CC_DURATION_MIN = 80.0
+USB_CV_DURATION_MIN = 40.0
+USB_FULL_CHARGE_MIN = USB_CC_DURATION_MIN + USB_CV_DURATION_MIN  # 120.0 min
+
+_MAX_POWER_RE = re.compile(r"(\d+)\s*mA", re.IGNORECASE)
+
+
+def parse_usb_max_power_ma(raw: str | int | None) -> int | None:
+    """Extracts USB bMaxPower current in mA (e.g. '300mA' -> 300)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = _MAX_POWER_RE.search(raw)
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
+
+
+def soc_to_charge_minutes(soc: float) -> float:
+    """Inverse C1-continuous CC/CV curve: maps SoC (0..100%) to equivalent charge minutes from 0%."""
+    if isinstance(soc, bool):
+        raise ValueError("SoC must be a finite number")
+    val = float(soc)
+    if not math.isfinite(val):
+        raise ValueError("SoC must be a finite number")
+    clamped = max(0.0, min(100.0, val))
+    if clamped <= USB_CC_END_SOC:
+        return (clamped / USB_CC_END_SOC) * USB_CC_DURATION_MIN
+    if clamped >= 100.0:
+        return USB_FULL_CHARGE_MIN
+    rem_ratio = (100.0 - clamped) / (100.0 - USB_CC_END_SOC)
+    return USB_CC_DURATION_MIN + USB_CV_DURATION_MIN * (1.0 - math.sqrt(rem_ratio))
+
+
+def charge_minutes_to_soc(minutes: float) -> float:
+    """Forward C1-continuous CC/CV curve: maps equivalent charge minutes (0..120) to SoC (0..100%)."""
+    if isinstance(minutes, bool):
+        raise ValueError("Charge minutes must be a finite number")
+    val = float(minutes)
+    if not math.isfinite(val):
+        raise ValueError("Charge minutes must be a finite number")
+    if val <= 0.0:
+        return 0.0
+    if val >= USB_FULL_CHARGE_MIN:
+        return 100.0
+    if val <= USB_CC_DURATION_MIN:
+        return (val / USB_CC_DURATION_MIN) * USB_CC_END_SOC
+    u = (val - USB_CC_DURATION_MIN) / USB_CV_DURATION_MIN
+    return USB_CC_END_SOC + (100.0 - USB_CC_END_SOC) * (1.0 - ((1.0 - u) ** 2))
+
+
+def estimate_usb_charging(
+    anchor_battery: int | None,
+    elapsed_ms: int,
+    max_power: str | int | None = None,
+) -> dict[str, Any]:
+    """Estimates live USB-C charging battery %, gain, elapsed minutes, and remaining ETA."""
+    if isinstance(elapsed_ms, bool) or not isinstance(elapsed_ms, (int, float)):
+        elapsed_sec = 0.0
+    else:
+        raw_ms = float(elapsed_ms)
+        elapsed_sec = max(0.0, raw_ms / 1000.0) if math.isfinite(raw_ms) else 0.0
+    elapsed_min_wall = elapsed_sec / 60.0
+    power_ma = parse_usb_max_power_ma(max_power)
+    rate_scale = (
+        1.0
+        if (power_ma is None or power_ma >= USB_DEFAULT_MAX_POWER_MA)
+        else max(0.25, float(power_ma) / float(USB_DEFAULT_MAX_POWER_MA))
+    )
+    effective_min = elapsed_min_wall * rate_scale
+    charge_minutes = int(round(elapsed_min_wall))
+    charge_seconds = int(round(elapsed_sec))
+
+    anchor: int | None = None
+    if (
+        anchor_battery is not None
+        and not isinstance(anchor_battery, bool)
+        and isinstance(anchor_battery, (int, float))
+        and math.isfinite(float(anchor_battery))
+    ):
+        candidate = int(anchor_battery)
+        if 0 <= candidate <= 100:
+            anchor = candidate
+
+    if anchor is not None:
+        t0 = soc_to_charge_minutes(anchor)
+        t_total = t0 + effective_min
+        if anchor >= 100 or t_total >= USB_FULL_CHARGE_MIN:
+            est_battery = 100
+            battery_precise = 100.0
+            gain_precise = round(max(0.0, 100.0 - float(anchor)), 1)
+            eta_min = 0
+            is_full = True
+        else:
+            soc_now = charge_minutes_to_soc(t_total)
+            est_battery = max(anchor, min(99, int(round(soc_now))))
+            battery_precise = max(float(anchor), min(99.9, round(soc_now, 1)))
+            gain_precise = round(max(0.0, battery_precise - float(anchor)), 1)
+            rem_effective = max(0.0, USB_FULL_CHARGE_MIN - t_total)
+            eta_min = max(1, int(math.ceil(rem_effective / rate_scale)))
+            is_full = False
+        return {
+            "battery": est_battery,
+            "battery_precise": battery_precise,
+            "battery_estimated": True,
+            "battery_source": "usb_estimated",
+            "usb_charge_anchor": anchor,
+            "usb_charge_gain": max(0, est_battery - anchor),
+            "usb_charge_gain_precise": gain_precise,
+            "usb_charge_minutes": charge_minutes,
+            "usb_charge_seconds": charge_seconds,
+            "usb_charge_eta_minutes": eta_min,
+            "usb_charge_full": is_full,
+        }
+
+    if effective_min >= USB_FULL_CHARGE_MIN:
+        return {
+            "battery": 100,
+            "battery_precise": 100.0,
+            "battery_estimated": True,
+            "battery_source": "usb_estimated",
+            "usb_charge_anchor": None,
+            "usb_charge_gain": 100,
+            "usb_charge_gain_precise": 100.0,
+            "usb_charge_minutes": charge_minutes,
+            "usb_charge_seconds": charge_seconds,
+            "usb_charge_eta_minutes": 0,
+            "usb_charge_full": True,
+        }
+
+    raw_gain = charge_minutes_to_soc(effective_min)
+    min_gain = min(99, int(round(raw_gain)))
+    gain_precise = min(99.9, round(raw_gain, 1))
+    max_eta = max(1, int(math.ceil((USB_FULL_CHARGE_MIN - effective_min) / rate_scale)))
+    return {
+        "battery": None,
+        "battery_precise": None,
+        "battery_estimated": False,
+        "battery_source": "usb",
+        "usb_charge_anchor": None,
+        "usb_charge_gain": min_gain,
+        "usb_charge_gain_precise": gain_precise,
+        "usb_charge_minutes": charge_minutes,
+        "usb_charge_seconds": charge_seconds,
+        "usb_charge_eta_minutes": max_eta,
+        "usb_charge_full": False,
+    }

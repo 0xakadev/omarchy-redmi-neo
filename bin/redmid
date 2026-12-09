@@ -25,7 +25,9 @@ import ctypes
 from dataclasses import dataclass
 import fcntl
 import json
+import math
 import re
+import select
 import signal
 import stat
 import struct
@@ -50,13 +52,68 @@ except ImportError:
 
 # ── Paths & Security Helpers ──
 
+MAX_CONFIG_BYTES = 262_144
+MAX_IPC_LINE_BYTES = 65_536
+_MAC_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$")
+_SINK_NAME_RE = re.compile(r"^[A-Za-z0-9_@][A-Za-z0-9_.:@+-]{0,255}$")
+_HEX4_RE = re.compile(r"^[0-9a-f]{4}$")
+_VALID_BATTERY_SOURCES = frozenset({
+    "rcsp",
+    "sysfs",
+    "upower",
+    "bluez",
+    "beacon",
+    "fastpair",
+    "usb",
+    "usb_cached",
+    "usb_estimated",
+    "cached",
+})
+
+
+def _is_secure_private_dir(path: Path) -> bool:
+    """Returns True iff `path` is an existing absolute non-symlink directory owned by UID with mode 0700."""
+    if not path.is_absolute():
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(st.st_mode)
+        and stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.getuid()
+        and (st.st_mode & 0o077) == 0
+    )
+
+
+def _safe_mkdir(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Refusing non-directory or symlink path: {path}")
+    if st.st_uid != os.getuid():
+        raise RuntimeError(f"Refusing directory owned by another UID: {path}")
+    if (st.st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
+
+
 def runtime_socket_path() -> Path:
+    uid = os.getuid()
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        base = Path(xdg)
-    else:
-        base = Path(f"/run/user/{os.getuid()}")
-    return base / "redmi-neo.sock"
+        cand = Path(xdg)
+        if _is_secure_private_dir(cand):
+            return cand / "redmi-neo.sock"
+    run_dir = Path(f"/run/user/{uid}")
+    if _is_secure_private_dir(run_dir):
+        return run_dir / "redmi-neo.sock"
+    fallback = Path.home() / ".cache" / f"omarchy-redmi-neo-{uid}"
+    _safe_mkdir(fallback)
+    return fallback / "redmi-neo.sock"
 
 
 def config_file_path() -> Path:
@@ -65,11 +122,169 @@ def config_file_path() -> Path:
     return base / "omarchy-redmi-neo" / "config.json"
 
 
-def _safe_mkdir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode):
-        raise RuntimeError(f"Refusing symlink directory: {path}")
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def _dumps_json_line(obj: dict[str, Any]) -> bytes:
+    return (json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _is_valid_sink_name(name: Any) -> bool:
+    return isinstance(name, str) and bool(_SINK_NAME_RE.match(name))
+
+
+def _parse_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _extract_valid_gen(req: dict[str, Any]) -> int | None:
+    raw = req.get("gen")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if 0 <= raw <= 9_007_199_254_740_991:
+        return raw
+    return None
+
+
+def _sanitize_loaded_config(raw: Any) -> dict[str, Any]:
+    """Normalizes persisted config.json values so corrupt or hostile types never crash initialization."""
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, Any] = {}
+
+    raw_mac = raw.get("mac")
+    if isinstance(raw_mac, str):
+        mac = raw_mac.strip().upper()
+        if _MAC_RE.match(mac):
+            clean["mac"] = mac
+
+    raw_name = raw.get("name")
+    if isinstance(raw_name, str):
+        name = protocol.clean_device_string(raw_name, max_len=128)
+        if name:
+            clean["name"] = name
+
+    for hex_key in ("vid", "pid"):
+        raw_hex = raw.get(hex_key)
+        if isinstance(raw_hex, str):
+            val_hex = raw_hex.strip().lower()
+            if _HEX4_RE.match(val_hex):
+                clean[hex_key] = val_hex
+
+    raw_fw = raw.get("firmware")
+    if isinstance(raw_fw, str):
+        fw = protocol.clean_device_string(raw_fw, max_len=32)
+        if fw:
+            clean["firmware"] = fw
+
+    raw_src = raw.get("battery_source")
+    if isinstance(raw_src, str) and raw_src in _VALID_BATTERY_SOURCES:
+        clean["battery_source"] = raw_src
+
+    for enum_key, allowed in (
+        ("anc", protocol.ANC_MODE_TO_BYTE),
+        ("anc_level", protocol.ANC_LEVEL_TO_BYTE),
+        ("trans_level", protocol.TRANS_LEVEL_TO_BYTE),
+        ("eq", protocol.EQ_PRESET_TO_BYTE),
+        ("anc_cycle", protocol.ANC_CYCLE_TO_BYTE),
+    ):
+        raw_enum = raw.get(enum_key)
+        if isinstance(raw_enum, str) and raw_enum in allowed:
+            clean[enum_key] = raw_enum
+
+    for bool_key in (
+        "adaptive_anc",
+        "multipoint",
+        "game_mode",
+        "auto_answer",
+        "ear_detection",
+        "last_battery_estimated",
+        "last_charging",
+    ):
+        raw_bool = raw.get(bool_key)
+        if isinstance(raw_bool, bool):
+            clean[bool_key] = raw_bool
+
+    raw_bands = raw.get("eq_bands")
+    if isinstance(raw_bands, list) and len(raw_bands) == 10:
+        parsed_bands: list[int] = []
+        ok_bands = True
+        for x in raw_bands:
+            fx = _parse_finite_float(x)
+            if fx is None:
+                ok_bands = False
+                break
+            parsed_bands.append(max(protocol.EQ_GAIN_MIN, min(protocol.EQ_GAIN_MAX, int(round(fx)))))
+        if ok_bands:
+            clean["eq_bands"] = parsed_bands
+
+    raw_gest = raw.get("gestures")
+    if isinstance(raw_gest, dict):
+        clean_gest: dict[str, str] = {}
+        for slot, action in raw_gest.items():
+            if (
+                isinstance(slot, str)
+                and isinstance(action, str)
+                and slot in protocol.GESTURE_SLOT_TO_BYTE
+                and action in protocol.GESTURE_ACTION_TO_BYTE
+            ):
+                clean_gest[slot] = action
+        if clean_gest:
+            clean["gestures"] = clean_gest
+
+    batt_f = _parse_finite_float(raw.get("last_battery"))
+    if batt_f is not None:
+        batt_i = int(round(batt_f))
+        if 0 <= batt_i <= 100:
+            clean["last_battery"] = batt_i
+
+    ts_f = _parse_finite_float(raw.get("last_battery_ts"))
+    if ts_f is not None and ts_f > 0:
+        clean["last_battery_ts"] = int(ts_f)
+
+    raw_sess = raw.get("usb_charge_session")
+    if isinstance(raw_sess, dict):
+        sess_serial = (
+            protocol.clean_device_string(raw_sess.get("serial") or "", max_len=64)
+            if isinstance(raw_sess.get("serial"), str)
+            else ""
+        )
+        sess_mac_raw = raw_sess.get("mac")
+        sess_mac = ""
+        if isinstance(sess_mac_raw, str):
+            cand_mac = sess_mac_raw.strip().upper()
+            if _MAC_RE.match(cand_mac):
+                sess_mac = cand_mac
+        ab_f = _parse_finite_float(raw_sess.get("anchor_battery"))
+        sess_ab: int | None = None
+        if ab_f is not None:
+            ab_i = int(round(ab_f))
+            if 0 <= ab_i <= 100:
+                sess_ab = ab_i
+        ams_f = _parse_finite_float(raw_sess.get("anchor_connected_ms"))
+        sess_ams = int(ams_f) if (ams_f is not None and ams_f >= 0) else 0
+        aw_f = _parse_finite_float(raw_sess.get("anchor_wall"))
+        sess_aw = int(aw_f) if (aw_f is not None and aw_f >= 0) else 0
+        clean["usb_charge_session"] = {
+            "serial": sess_serial,
+            "mac": sess_mac,
+            "anchor_battery": sess_ab,
+            "anchor_connected_ms": sess_ams,
+            "anchor_wall": sess_aw,
+        }
+
+    return clean
 
 
 def load_config() -> dict[str, Any]:
@@ -77,12 +292,18 @@ def load_config() -> dict[str, Any]:
     fd: int | None = None
     fd_owned = False
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(str(path), flags)
-        fh = os.fdopen(fd, "r", encoding="utf-8")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > MAX_CONFIG_BYTES:
+            return {}
+        fh = os.fdopen(fd, "rb")
         fd_owned = True
         with fh:
-            data = json.load(fh)
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
+            if len(raw) > MAX_CONFIG_BYTES:
+                return {}
+            data = _loads_strict_json(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         return {}
@@ -107,11 +328,17 @@ def save_config(data: dict[str, Any]) -> None:
             fh = os.fdopen(fd, "w", encoding="utf-8")
             fd_owned = True
             with fh:
-                json.dump(data, fh, indent=2, sort_keys=True)
+                json.dump(data, fh, indent=2, sort_keys=True, allow_nan=False)
                 fh.flush()
                 os.fsync(fh.fileno())
-            if path.exists() and path.is_symlink():
-                raise RuntimeError(f"Refusing to overwrite symlink config: {path}")
+            try:
+                target_st = os.lstat(path)
+            except FileNotFoundError:
+                target_st = None
+            if target_st is not None and (
+                stat.S_ISLNK(target_st.st_mode) or not stat.S_ISREG(target_st.st_mode)
+            ):
+                raise RuntimeError(f"Refusing to overwrite non-regular config path: {path}")
             os.replace(tmp_name, str(path))
         finally:
             if not fd_owned:
@@ -250,6 +477,18 @@ def _get_libbt() -> Any:
 
 def sdp_find_rfcomm_channel(mac: str, uuid_str: str, libbt: Any = None) -> int | None:
     """Queries the remote Bluetooth device SDP server for the RFCOMM channel of `uuid_str`."""
+    if not isinstance(mac, str) or not isinstance(uuid_str, str):
+        return None
+    mac_norm = mac.strip().upper()
+    if not _MAC_RE.match(mac_norm):
+        return None
+    try:
+        raw_uuid = bytes.fromhex(uuid_str.replace("-", ""))
+    except ValueError:
+        return None
+    if len(raw_uuid) != 16:
+        return None
+
     if libbt is None:
         libbt = _get_libbt()
         if libbt is None:
@@ -258,7 +497,7 @@ def sdp_find_rfcomm_channel(mac: str, uuid_str: str, libbt: Any = None) -> int |
         _configure_libbt(libbt)
 
     try:
-        parts = [int(x, 16) for x in mac.split(":")]
+        parts = [int(x, 16) for x in mac_norm.split(":")]
         if len(parts) != 6:
             return None
         bd_any = _bdaddr_t((ctypes.c_uint8 * 6)(0, 0, 0, 0, 0, 0))
@@ -270,7 +509,6 @@ def sdp_find_rfcomm_channel(mac: str, uuid_str: str, libbt: Any = None) -> int |
 
         try:
             u = _uuid_t()
-            raw_uuid = bytes.fromhex(uuid_str.replace("-", ""))
             libbt.sdp_uuid128_create(ctypes.byref(u), raw_uuid)
 
             search_list = ctypes.POINTER(_sdp_list_t)()
@@ -382,11 +620,14 @@ def query_bluez_devices() -> list[dict[str, Any]]:
             dev_props = ifaces.get("org.bluez.Device1")
             if not dev_props:
                 continue
-            mac = str(dev_props.get("Address", "")).upper()
-            if not mac:
+            mac = str(dev_props.get("Address", "")).strip().upper()
+            if not _MAC_RE.match(mac):
                 continue
-            name = str(dev_props.get("Name", "") or dev_props.get("Alias", "") or mac)
-            alias = str(dev_props.get("Alias", "") or name)
+            name = (
+                protocol.clean_device_string(str(dev_props.get("Name", "") or dev_props.get("Alias", "") or mac))
+                or mac
+            )
+            alias = protocol.clean_device_string(str(dev_props.get("Alias", "") or name)) or name
             connected = bool(dev_props.get("Connected", False))
             paired = bool(dev_props.get("Paired", False))
             uuids = [str(u).lower() for u in dev_props.get("UUIDs", [])]
@@ -406,7 +647,11 @@ def query_bluez_devices() -> list[dict[str, Any]]:
             bluez_battery: int | None = None
             if batt_props and "Percentage" in batt_props:
                 try:
-                    bluez_battery = int(batt_props["Percentage"])
+                    raw_pct = batt_props["Percentage"]
+                    if not isinstance(raw_pct, bool):
+                        cand_pct = int(raw_pct)
+                        if 0 <= cand_pct <= 100:
+                            bluez_battery = cand_pct
                 except Exception:
                     bluez_battery = None
 
@@ -423,6 +668,7 @@ def query_bluez_devices() -> list[dict[str, Any]]:
                 "beacon_charging": mfg_parsed.get("charging", False),
                 "vid": mfg_parsed.get("vid"),
                 "pid": mfg_parsed.get("pid"),
+                "mac_tail": mfg_parsed.get("mac_tail"),
             }
             item["is_redmi_neo"] = is_redmi_neo_candidate(item)
             devices.append(item)
@@ -515,6 +761,17 @@ def _format_sample_rate_khz(hz: int) -> str:
     return f"{khz:.1f}kHz"
 
 
+def _read_usb_connected_duration_ms(entry: Path) -> int | None:
+    raw = _read_sysfs_text(entry / "power" / "connected_duration")
+    if raw is None:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
 def query_usb_redmi_neo(sysfs_usb_root: Path = Path("/sys/bus/usb/devices")) -> dict[str, Any] | None:
     """Detects REDMI Headphones Neo (VID 0x2717 / PID 0x50F0) connected via USB-C cable."""
     target_vid = f"{protocol.VENDOR_ID:04x}"
@@ -538,16 +795,178 @@ def query_usb_redmi_neo(sysfs_usb_root: Path = Path("/sys/bus/usb/devices")) -> 
             return {
                 "vid": vid,
                 "pid": pid,
-                "product": _read_sysfs_text(entry / "product") or protocol.DEVICE_NAME_DEFAULT,
-                "manufacturer": _read_sysfs_text(entry / "manufacturer"),
-                "serial": _read_sysfs_text(entry / "serial"),
-                "bcd_device": _read_sysfs_text(entry / "bcdDevice"),
-                "max_power": _read_sysfs_text(entry / "bMaxPower"),
+                "product": protocol.clean_device_string(_read_sysfs_text(entry / "product") or "")
+                or protocol.DEVICE_NAME_DEFAULT,
+                "manufacturer": protocol.clean_device_string(_read_sysfs_text(entry / "manufacturer") or "") or None,
+                "serial": protocol.clean_device_string(_read_sysfs_text(entry / "serial") or "", max_len=64) or None,
+                "bcd_device": protocol.clean_device_string(_read_sysfs_text(entry / "bcdDevice") or "", max_len=16)
+                or None,
+                "max_power": protocol.clean_device_string(_read_sysfs_text(entry / "bMaxPower") or "", max_len=32)
+                or None,
+                "connected_duration_ms": _read_usb_connected_duration_ms(entry),
                 "sysfs_path": str(entry),
             }
     except OSError:
         return None
     return None
+
+
+def _battery_identity_keys(usb_dev: dict[str, Any] | None, mac: str) -> dict[str, str]:
+    usb_sysfs_real = ""
+    if usb_dev and usb_dev.get("sysfs_path") and os.path.exists(str(usb_dev["sysfs_path"])):
+        usb_sysfs_real = os.path.realpath(str(usb_dev["sysfs_path"]))
+    raw_serial = str((usb_dev or {}).get("serial") or "").strip()
+    usb_serial = raw_serial.lower() if len(raw_serial) >= 4 else ""
+    mac_clean = (mac or "").strip().upper()
+    if not _MAC_RE.match(mac_clean):
+        mac_clean = ""
+    mac_colon = mac_clean.lower()
+    return {
+        "usb_sysfs_real": usb_sysfs_real,
+        "usb_serial": usb_serial,
+        "mac_colon": mac_colon,
+        "mac_under": mac_colon.replace(":", "_"),
+    }
+
+
+def _battery_haystack_matches(haystack: str, keys: dict[str, str]) -> bool:
+    if "2717" in haystack and "50f0" in haystack:
+        return True
+    if "redmi headphones neo" in haystack:
+        return True
+    if keys["usb_serial"] and keys["usb_serial"] in haystack:
+        return True
+    if keys["mac_colon"] and (keys["mac_colon"] in haystack or keys["mac_under"] in haystack):
+        return True
+    return False
+
+
+def query_sysfs_usb_battery(
+    usb_dev: dict[str, Any] | None,
+    mac: str = "",
+    power_supply_root: Path = Path("/sys/class/power_supply"),
+) -> dict[str, Any] | None:
+    """Finds a kernel power_supply battery that belongs to the headset (never the laptop BAT0/AC)."""
+    keys = _battery_identity_keys(usb_dev, mac)
+    try:
+        entries = sorted(power_supply_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for ps_dir in entries:
+        try:
+            ps_type = (_read_sysfs_text(ps_dir / "type") or "").strip().lower()
+            if ps_type and ps_type != "battery":
+                continue
+            under_usb = False
+            dev_link = ps_dir / "device"
+            if keys["usb_sysfs_real"] and dev_link.exists():
+                dev_real = os.path.realpath(str(dev_link))
+                under_usb = (
+                    dev_real == keys["usb_sysfs_real"]
+                    or dev_real.startswith(keys["usb_sysfs_real"] + os.sep)
+                )
+            haystack = " ".join(
+                [
+                    ps_dir.name,
+                    _read_sysfs_text(ps_dir / "uevent") or "",
+                    _read_sysfs_text(ps_dir / "model_name") or "",
+                    _read_sysfs_text(ps_dir / "serial_number") or "",
+                ]
+            ).lower()
+            if not (under_usb or _battery_haystack_matches(haystack, keys)):
+                continue
+            raw_cap = _read_sysfs_text(ps_dir / "capacity")
+            if raw_cap is None:
+                continue
+            cap = int(raw_cap)
+            if cap < 0 or cap > 100:
+                continue
+            status = (_read_sysfs_text(ps_dir / "status") or "").strip().lower()
+            return {
+                "battery": cap,
+                "charging": status in ("charging", "full") or (usb_dev is not None and status != "discharging"),
+                "full": status == "full",
+                "source": "sysfs",
+            }
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def query_upower_usb_battery(usb_dev: dict[str, Any] | None, mac: str = "") -> dict[str, Any] | None:
+    """Finds a UPower peripheral battery that belongs to the headset (never the laptop battery)."""
+    if dbus is None:
+        return None
+    keys = _battery_identity_keys(usb_dev, mac)
+    try:
+        with _DBUS_LOCK:
+            bus = _get_system_bus()
+            if bus is None:
+                return None
+            paths = bus.call_blocking(
+                "org.freedesktop.UPower",
+                "/org/freedesktop/UPower",
+                "org.freedesktop.UPower",
+                "EnumerateDevices",
+                "",
+                (),
+                timeout=1.0,
+            )
+            for obj_path in paths:
+                path_s = str(obj_path)
+                if path_s.endswith("/DisplayDevice") or "/line_power_" in path_s:
+                    continue
+                props = bus.call_blocking(
+                    "org.freedesktop.UPower",
+                    path_s,
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    "s",
+                    ("org.freedesktop.UPower.Device",),
+                    timeout=1.0,
+                )
+                if int(props.get("Type", 0)) == 1:
+                    continue
+                haystack = " ".join(
+                    [
+                        path_s,
+                        str(props.get("NativePath", "")),
+                        str(props.get("Model", "")),
+                        str(props.get("Serial", "")),
+                    ]
+                ).lower()
+                if not _battery_haystack_matches(haystack, keys):
+                    continue
+                if "Percentage" not in props:
+                    continue
+                pct_f = _parse_finite_float(props["Percentage"])
+                if pct_f is None:
+                    continue
+                pct = int(round(pct_f))
+                if pct < 0 or pct > 100:
+                    continue
+                up_state = int(props.get("State", 0))
+                return {
+                    "battery": pct,
+                    "charging": up_state in (1, 4, 5) or (usb_dev is not None and up_state != 2),
+                    "full": up_state == 4,
+                    "source": "upower",
+                }
+    except Exception:
+        return None
+    return None
+
+
+def query_kernel_usb_battery(
+    usb_dev: dict[str, Any] | None,
+    mac: str = "",
+    power_supply_root: Path = Path("/sys/class/power_supply"),
+    check_upower: bool = True,
+) -> dict[str, Any] | None:
+    found = query_sysfs_usb_battery(usb_dev, mac=mac, power_supply_root=power_supply_root)
+    if found is None and check_upower:
+        found = query_upower_usb_battery(usb_dev, mac=mac)
+    return found
 
 
 def _parse_alsa_stream0(text: str) -> dict[str, str | None]:
@@ -645,8 +1064,10 @@ def _parse_pactl_usb_audio(
             continue
         m_name = re.search(r"^\s*Name:\s*([^\n]+)", blk, re.MULTILINE)
         if m_name:
-            sink_name = m_name.group(1).strip()
-            is_default = bool(default_sink and sink_name == default_sink.strip())
+            cand_sink = m_name.group(1).strip()
+            if _is_valid_sink_name(cand_sink):
+                sink_name = cand_sink
+                is_default = bool(default_sink and sink_name == default_sink.strip())
         m_spec = re.search(r"Sample Specification:\s*([A-Za-z0-9_]+)\s+\d+ch\s+(\d+)Hz", blk)
         if m_spec:
             fmt = m_spec.group(1).lower()
@@ -748,6 +1169,11 @@ def query_usb_audio_info(
 
 def bluez_connect_device(mac: str, connect: bool) -> tuple[bool, str | None]:
     """Connects or disconnects the device via BlueZ D-Bus (with bluetoothctl fallback)."""
+    if not isinstance(mac, str):
+        return False, "Invalid Bluetooth MAC address"
+    mac = mac.strip().upper()
+    if not _MAC_RE.match(mac):
+        return False, "Invalid Bluetooth MAC address"
     action = "connect" if connect else "disconnect"
     if dbus is not None:
         try:
@@ -805,7 +1231,6 @@ DEFAULT_GESTURES = {
     "long": "anc_cycle",
 }
 
-_MAC_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$")
 _KEEP_PENDING_TRANS = object()
 
 
@@ -829,18 +1254,49 @@ _ACTIVE_SUB = threading.local()
 
 
 class _ClientSubscriber:
-    """Thread-safe NDJSON writer for a persistent IPC subscriber socket."""
+    """Thread-safe non-blocking NDJSON writer with a strict total deadline for a persistent IPC socket."""
+
+    SEND_DEADLINE_SEC = 0.25
 
     def __init__(self, conn: socket.socket) -> None:
         self.conn = conn
         self._send_lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        RedmiNeoDaemon._close_socket_safely(self.conn)
 
     def send_bytes(self, data: bytes) -> bool:
+        if not data:
+            return True
         with self._send_lock:
+            if self._closed:
+                return False
+            view = memoryview(data)
+            total = len(view)
+            sent = 0
+            deadline = time.monotonic() + self.SEND_DEADLINE_SEC
+            msg_dontwait = getattr(socket, "MSG_DONTWAIT", 0)
             try:
-                self.conn.sendall(data)
+                while sent < total:
+                    try:
+                        n = self.conn.send(view[sent:], msg_dontwait)
+                    except (BlockingIOError, InterruptedError):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            return False
+                        poller = select.poll()
+                        poller.register(self.conn.fileno(), select.POLLOUT)
+                        events = poller.poll(max(1, int(remaining * 1000)))
+                        if not events or not (events[0][1] & select.POLLOUT):
+                            return False
+                        continue
+                    if n <= 0:
+                        return False
+                    sent += n
                 return True
-            except OSError:
+            except (OSError, ValueError):
                 return False
 
 
@@ -860,7 +1316,7 @@ class RedmiNeoDaemon:
         self._sub_lock = threading.Lock()
         self._subscribers: set[_ClientSubscriber] = set()
         self._last_broadcast_line = b""
-        self._cfg = load_config()
+        self._cfg = _sanitize_loaded_config(load_config())
         self._seq = 0
         self._session_epoch = 0
         self._rfcomm_sock: socket.socket | None = None
@@ -898,6 +1354,30 @@ class RedmiNeoDaemon:
         raw_cfg_mac = str(self._cfg.get("mac") or "").strip().upper()
         initial_mac = raw_cfg_mac if _MAC_RE.match(raw_cfg_mac) else ""
 
+        raw_last_batt = self._cfg.get("last_battery")
+        initial_batt: int | None = (
+            int(raw_last_batt)
+            if (
+                isinstance(raw_last_batt, (int, float))
+                and not isinstance(raw_last_batt, bool)
+                and 0 <= int(raw_last_batt) <= 100
+            )
+            else None
+        )
+        initial_batt_est = bool(self._cfg.get("last_battery_estimated", False)) if initial_batt is not None else False
+        raw_ts = self._cfg.get("last_battery_ts")
+        self._last_live_battery_ts: int | None = (
+            int(raw_ts)
+            if (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0)
+            else None
+        )
+        raw_sess = self._cfg.get("usb_charge_session")
+        self._usb_session: dict[str, Any] | None = dict(raw_sess) if isinstance(raw_sess, dict) else None
+        self._usb_session_last_ms: int | None = None
+        self._usb_session_anchor_mono: float | None = None
+        self._last_upower_batt: dict[str, Any] | None = None
+        self._did_initial_refresh = False
+
         # Initialize state from persisted config so the UI always has rich context
         self.state: dict[str, Any] = {
             "connected": False,
@@ -913,9 +1393,18 @@ class RedmiNeoDaemon:
             "vid": self._cfg.get("vid", "2717"),
             "pid": self._cfg.get("pid", "50f0"),
             "firmware": self._cfg.get("firmware"),
-            "battery": self._cfg.get("last_battery"),
+            "battery": initial_batt,
+            "battery_precise": float(initial_batt) if initial_batt is not None else None,
+            "battery_estimated": initial_batt_est,
             "charging": False,
             "usb_charging": False,
+            "usb_charge_anchor": None,
+            "usb_charge_gain": None,
+            "usb_charge_gain_precise": None,
+            "usb_charge_minutes": None,
+            "usb_charge_seconds": None,
+            "usb_charge_eta_minutes": None,
+            "usb_charge_full": False,
             "usb_serial": None,
             "usb_max_power": None,
             "usb_sink_name": None,
@@ -961,7 +1450,8 @@ class RedmiNeoDaemon:
             str(self.state["eq"]),
             list(self.state["eq_bands"]),
         )
-        self._bt_battery_cache: int | None = self.state.get("battery")
+        self._bt_battery_cache: int | None = initial_batt
+        self._bt_battery_estimated: bool = initial_batt_est
         if len(self.state["eq_bands"]) != 10:
             self.state["eq_bands"] = [0] * 10
 
@@ -1070,6 +1560,15 @@ class RedmiNeoDaemon:
     def _reset_headset_telemetry_locked(self) -> None:
         self.state["firmware"] = None
         self.state["battery"] = None
+        self.state["battery_precise"] = None
+        self.state["battery_estimated"] = False
+        self.state["usb_charge_anchor"] = None
+        self.state["usb_charge_gain"] = None
+        self.state["usb_charge_gain_precise"] = None
+        self.state["usb_charge_minutes"] = None
+        self.state["usb_charge_seconds"] = None
+        self.state["usb_charge_eta_minutes"] = None
+        self.state["usb_charge_full"] = False
         self.state["battery_left"] = None
         self.state["battery_right"] = None
         self.state["battery_case"] = None
@@ -1096,6 +1595,196 @@ class RedmiNeoDaemon:
         self._bt_anc_cache = ("off", "balanced", False)
         self._bt_eq_cache = ("balanced", [0] * 10)
         self._bt_battery_cache = None
+        self._bt_battery_estimated = False
+        self._last_live_battery_ts = None
+        self._usb_session = None
+        self._usb_session_last_ms = None
+        self._usb_session_anchor_mono = None
+        self._last_upower_batt = None
+
+    def _clear_usb_charge_telemetry_locked(self) -> None:
+        self.state["usb_charge_anchor"] = None
+        self.state["usb_charge_gain"] = None
+        self.state["usb_charge_gain_precise"] = None
+        self.state["usb_charge_minutes"] = None
+        self.state["usb_charge_seconds"] = None
+        self.state["usb_charge_eta_minutes"] = None
+        self.state["usb_charge_full"] = False
+        self._usb_session = None
+        self._usb_session_last_ms = None
+        self._usb_session_anchor_mono = None
+
+    def _record_live_battery_locked(
+        self,
+        level: int,
+        charging: bool,
+        source: str,
+        usb_dev: dict[str, Any] | None = None,
+        is_full: bool = False,
+    ) -> None:
+        """Stores a measured (non-estimated) battery reading and re-anchors any USB charge session."""
+        lvl = max(0, min(100, int(level)))
+        if (
+            self.state.get("battery") != lvl
+            or bool(self.state.get("battery_estimated"))
+            or self._last_live_battery_ts is None
+        ):
+            self._last_live_battery_ts = int(time.time())
+        self.state["battery"] = lvl
+        self.state["battery_precise"] = float(lvl)
+        self.state["battery_estimated"] = False
+        self.state["charging"] = bool(charging) or bool(self.state.get("usb_connected"))
+        self.state["battery_source"] = source
+        self._bt_battery_cache = lvl
+        self._bt_battery_estimated = False
+        if self.state.get("usb_connected"):
+            src_dev = usb_dev or self._last_usb_dev or {}
+            conn_ms = int(src_dev.get("connected_duration_ms") or 0)
+            sess = self._usb_session
+            if sess is None or sess.get("anchor_battery") != lvl:
+                self._usb_session = {
+                    "serial": str(src_dev.get("serial") or "").strip(),
+                    "mac": str(self.state.get("mac") or "").strip().upper(),
+                    "anchor_battery": lvl,
+                    "anchor_connected_ms": conn_ms,
+                    "anchor_wall": int(time.time()),
+                }
+                self._usb_session_anchor_mono = time.monotonic()
+            self._usb_session_last_ms = conn_ms
+            est = protocol.estimate_usb_charging(lvl, 0, self.state.get("usb_max_power"))
+            full = bool(is_full) or lvl >= 100
+            self.state["usb_charge_anchor"] = lvl
+            self.state["usb_charge_gain"] = 0
+            self.state["usb_charge_gain_precise"] = 0.0
+            self.state["usb_charge_minutes"] = int(round(conn_ms / 60000.0))
+            self.state["usb_charge_seconds"] = int(round(conn_ms / 1000.0))
+            self.state["usb_charge_full"] = full
+            self.state["usb_charge_eta_minutes"] = 0 if full else est["usb_charge_eta_minutes"]
+
+    def _update_usb_estimated_battery_locked(
+        self,
+        usb_dev: dict[str, Any],
+        *,
+        was_usb_connected: bool,
+        is_initial_refresh: bool,
+    ) -> None:
+        """Tier 4: CC/CV charge estimate anchored to the last known live battery and USB plug time."""
+        cur_serial = str(usb_dev.get("serial") or "").strip()
+        cur_mac = str(self.state.get("mac") or "").strip().upper()
+        conn_ms = usb_dev.get("connected_duration_ms")
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        sess = self._usb_session
+
+        reuse = False
+        if isinstance(sess, dict):
+            same_serial = not (sess.get("serial") and cur_serial) or sess.get("serial") == cur_serial
+            same_mac = not (sess.get("mac") and cur_mac) or sess.get("mac") == cur_mac
+            if not is_initial_refresh and not was_usb_connected:
+                reuse = False
+            elif conn_ms is not None:
+                anchor_ms = int(sess.get("anchor_connected_ms") or 0)
+                prev_ms = self._usb_session_last_ms if self._usb_session_last_ms is not None else anchor_ms
+                anchor_wall = float(sess.get("anchor_wall") or now_wall)
+                expected_ms = anchor_ms + max(0.0, (now_wall - anchor_wall) * 1000.0)
+                clock_aligned = (not is_initial_refresh) or (abs(conn_ms - expected_ms) <= 180_000)
+                reuse = (
+                    same_serial
+                    and same_mac
+                    and conn_ms >= anchor_ms
+                    and (conn_ms + 2000 >= prev_ms)
+                    and clock_aligned
+                )
+            else:
+                reuse = (
+                    same_serial
+                    and same_mac
+                    and was_usb_connected
+                    and (self._usb_session_anchor_mono is not None)
+                )
+
+        if not reuse:
+            anchor_batt: int | None
+            if self._bt_battery_cache is not None:
+                anchor_batt = int(self._bt_battery_cache)
+            else:
+                cur_b = self.state.get("battery")
+                anchor_batt = (
+                    int(cur_b)
+                    if (isinstance(cur_b, int) and not isinstance(cur_b, bool) and 0 <= int(cur_b) <= 100)
+                    else None
+                )
+            if conn_ms is not None:
+                if is_initial_refresh and conn_ms > 0:
+                    plug_wall = now_wall - (conn_ms / 1000.0)
+                    if self._last_live_battery_ts is None or self._last_live_battery_ts <= plug_wall + 5.0:
+                        anchor_ms_new = 0
+                        anchor_wall_int = int(plug_wall)
+                    else:
+                        anchor_ms_new = min(
+                            int(conn_ms),
+                            max(0, int((self._last_live_battery_ts - plug_wall) * 1000.0)),
+                        )
+                        anchor_wall_int = int(self._last_live_battery_ts)
+                else:
+                    anchor_ms_new = int(conn_ms)
+                    anchor_wall_int = int(now_wall)
+            else:
+                anchor_ms_new = 0
+                anchor_wall_int = int(now_wall)
+            self._usb_session = {
+                "serial": cur_serial,
+                "mac": cur_mac,
+                "anchor_battery": anchor_batt,
+                "anchor_connected_ms": anchor_ms_new,
+                "anchor_wall": anchor_wall_int,
+            }
+            self._usb_session_anchor_mono = now_mono
+            self._usb_session_last_ms = conn_ms
+        else:
+            assert self._usb_session is not None
+            if not self._usb_session.get("serial") and cur_serial:
+                self._usb_session["serial"] = cur_serial
+            if not self._usb_session.get("mac") and cur_mac:
+                self._usb_session["mac"] = cur_mac
+            raw_anchor = self._usb_session.get("anchor_battery")
+            sess_anchor_ok = (
+                isinstance(raw_anchor, (int, float))
+                and not isinstance(raw_anchor, bool)
+                and 0 <= int(raw_anchor) <= 100
+            )
+            if not sess_anchor_ok and self._bt_battery_cache is not None:
+                self._usb_session["anchor_battery"] = int(self._bt_battery_cache)
+            if self._usb_session_anchor_mono is None:
+                self._usb_session_anchor_mono = now_mono - max(
+                    0.0, now_wall - float(self._usb_session.get("anchor_wall") or now_wall)
+                )
+            self._usb_session_last_ms = conn_ms
+
+        assert self._usb_session is not None
+        if conn_ms is not None:
+            elapsed_ms = max(0, int(conn_ms) - int(self._usb_session.get("anchor_connected_ms") or 0))
+        else:
+            elapsed_ms = max(0, int((now_mono - (self._usb_session_anchor_mono or now_mono)) * 1000.0))
+        est = protocol.estimate_usb_charging(
+            self._usb_session.get("anchor_battery"),
+            elapsed_ms,
+            usb_dev.get("max_power"),
+        )
+        self.state["battery"] = est["battery"]
+        self.state["battery_precise"] = est["battery_precise"]
+        self.state["battery_estimated"] = bool(est["battery_estimated"])
+        self.state["battery_source"] = est["battery_source"]
+        self.state["usb_charge_anchor"] = est["usb_charge_anchor"]
+        self.state["usb_charge_gain"] = est["usb_charge_gain"]
+        self.state["usb_charge_gain_precise"] = est["usb_charge_gain_precise"]
+        self.state["usb_charge_minutes"] = est["usb_charge_minutes"]
+        self.state["usb_charge_seconds"] = est["usb_charge_seconds"]
+        self.state["usb_charge_eta_minutes"] = est["usb_charge_eta_minutes"]
+        self.state["usb_charge_full"] = bool(est["usb_charge_full"])
+        if est["battery"] is not None:
+            self._bt_battery_cache = int(est["battery"])
+            self._bt_battery_estimated = True
 
     def _start_rfcomm_connect_locked(self, mac: str, now: float | None = None) -> None:
         if self._rfcomm_sock is not None or self._connecting_mac == mac:
@@ -1106,11 +1795,15 @@ class RedmiNeoDaemon:
         self._last_rfcomm_attempt = now if now is not None else time.monotonic()
         self._connecting_mac = mac
         self._connecting_epoch = epoch
-        threading.Thread(
-            target=self._connect_rfcomm_worker,
-            args=(mac, epoch),
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._connect_rfcomm_worker,
+                args=(mac, epoch),
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            if self._connecting_epoch == epoch:
+                self._connecting_mac = None
 
     def _next_seq(self) -> int:
         with self._lock:
@@ -1156,9 +1849,23 @@ class RedmiNeoDaemon:
                     self._cfg["anc"], self._cfg["anc_level"], self._cfg["adaptive_anc"] = self._bt_anc_cache
                     self._cfg["eq"], self._cfg["eq_bands"] = self._bt_eq_cache[0], list(self._bt_eq_cache[1])
                 if self.state.get("battery") is not None:
-                    self._cfg["last_battery"] = self.state["battery"]
+                    prev_saved_batt = self._cfg.get("last_battery")
+                    cur_batt = int(self.state["battery"])
+                    is_est = bool(self.state.get("battery_estimated", False))
+                    self._cfg["last_battery"] = cur_batt
+                    self._cfg["last_battery_estimated"] = is_est
                     self._cfg["last_charging"] = bool(self.state.get("charging", False))
-                serialized = json.dumps(self._cfg, sort_keys=True)
+                    if not is_est and self._last_live_battery_ts is not None:
+                        self._cfg["last_battery_ts"] = self._last_live_battery_ts
+                    elif is_est and prev_saved_batt != cur_batt and self._usb_session is not None:
+                        self._cfg["last_battery_ts"] = int(self._usb_session.get("anchor_wall") or 0) + int(
+                            (self.state.get("usb_charge_minutes") or 0) * 60
+                        )
+                if self.state.get("usb_connected") and self._usb_session is not None:
+                    self._cfg["usb_charge_session"] = dict(self._usb_session)
+                else:
+                    self._cfg.pop("usb_charge_session", None)
+                serialized = json.dumps(self._cfg, sort_keys=True, allow_nan=False)
                 if serialized == self._last_saved_cfg:
                     # Unchanged: skip the temp-file + fsync that used to run on every poll/packet.
                     return
@@ -1190,12 +1897,20 @@ class RedmiNeoDaemon:
             if not self._subscribers:
                 self._last_broadcast_line = b""
 
+    def close_all_subscribers(self) -> None:
+        with self._sub_lock:
+            subs = list(self._subscribers)
+            self._subscribers.clear()
+            self._last_broadcast_line = b""
+        for sub in subs:
+            sub.close()
+
     def _notify_subscribers(self, force: bool = False) -> None:
         with self._sub_lock:
             if not self._subscribers:
                 self._last_broadcast_line = b""
                 return
-        payload = (json.dumps(self._snapshot_state(), separators=(",", ":")) + "\n").encode("utf-8")
+        payload = _dumps_json_line(self._snapshot_state())
         with self._sub_lock:
             if not self._subscribers:
                 self._last_broadcast_line = b""
@@ -1215,6 +1930,10 @@ class RedmiNeoDaemon:
             with self._sub_lock:
                 for sub in dead:
                     self._subscribers.discard(sub)
+                if not self._subscribers:
+                    self._last_broadcast_line = b""
+            for sub in dead:
+                sub.close()
 
     # ── BlueZ & USB System Refresh ──
 
@@ -1237,7 +1956,11 @@ class RedmiNeoDaemon:
                 )
             )
             if use_cached_usb:
-                usb_dev = cached_usb_dev
+                usb_dev = dict(cached_usb_dev) if cached_usb_dev is not None else None
+                if usb_dev is not None and usb_dev.get("sysfs_path"):
+                    fresh_ms = _read_usb_connected_duration_ms(Path(str(usb_dev["sysfs_path"])))
+                    if fresh_ms is not None:
+                        usb_dev["connected_duration_ms"] = fresh_ms
             else:
                 usb_dev = query_usb_redmi_neo()
                 with self._lock:
@@ -1283,6 +2006,21 @@ class RedmiNeoDaemon:
             if chosen is None and supported_devices:
                 chosen = supported_devices[0]
 
+            # Companion BLE RPA beacon: the headset advertises battery under a random address
+            # while its Classic MAC stays hidden; correlate via the MAC tail in 0x1727 data.
+            if chosen is not None and chosen.get("beacon_battery") is None:
+                for d in devices:
+                    if d is chosen or d.get("beacon_battery") is None:
+                        continue
+                    tail = d.get("mac_tail")
+                    if (tail and str(chosen["mac"]).endswith(str(tail))) or (
+                        d.get("pid") == "50f0" and len(supported_devices) == 1
+                    ):
+                        chosen = dict(chosen)
+                        chosen["beacon_battery"] = d["beacon_battery"]
+                        chosen["beacon_charging"] = bool(d.get("beacon_charging", False))
+                        break
+
             bt_connected = bool(chosen and chosen.get("connected"))
             audio_info: dict[str, str | None] | None = None
             usb_audio_info: dict[str, Any] | None = None
@@ -1311,8 +2049,21 @@ class RedmiNeoDaemon:
                     cards_stdout=shared_cards_stdout,
                 )
 
+            kernel_batt: dict[str, Any] | None = None
+            if usb_connected:
+                kb_mac = str(chosen["mac"]) if chosen else preferred_mac
+                kernel_batt = query_sysfs_usb_battery(usb_dev, mac=kb_mac)
+                if kernel_batt is None:
+                    if need_usb_pactl:
+                        self._last_upower_batt = query_upower_usb_battery(usb_dev, mac=kb_mac)
+                    kernel_batt = self._last_upower_batt
+            else:
+                self._last_upower_batt = None
+
             sock_to_close: socket.socket | None = None
             with self._lock:
+                is_initial_refresh = not self._did_initial_refresh
+                self._did_initial_refresh = True
                 if need_bluez:
                     self._has_bluez_snapshot = True
                     self._supported_macs = {d["mac"] for d in supported_devices}
@@ -1386,6 +2137,7 @@ class RedmiNeoDaemon:
                         )
                         if self.state.get("battery") is not None:
                             self._bt_battery_cache = int(self.state["battery"])
+                            self._bt_battery_estimated = bool(self.state.get("battery_estimated", False))
                     self.state["anc"] = "off"
                     self.state["adaptive_anc"] = False
                     self.state["anc_available"] = False
@@ -1404,6 +2156,7 @@ class RedmiNeoDaemon:
                         )
                         if self.state.get("battery") is None and self._bt_battery_cache is not None:
                             self.state["battery"] = self._bt_battery_cache
+                            self.state["battery_estimated"] = self._bt_battery_estimated
 
                 has_live_batt = False
                 if chosen is not None:
@@ -1427,21 +2180,6 @@ class RedmiNeoDaemon:
                     if chosen.get("pid"):
                         self.state["pid"] = chosen["pid"]
 
-                    # Update battery from BlueZ Battery1 or BLE ManufacturerData 0xFFFF beacon
-                    # if RCSP hasn't provided a fresher reading while connected
-                    if chosen.get("bluez_battery") is not None and not self.state.get("rcsp_connected"):
-                        self.state["battery"] = chosen["bluez_battery"]
-                        self._bt_battery_cache = int(chosen["bluez_battery"])
-                        self.state["battery_source"] = "bluez"
-                        has_live_batt = True
-                    elif chosen.get("beacon_battery") is not None and (
-                        self.state.get("battery") is None or not self.state.get("rcsp_connected")
-                    ):
-                        self.state["battery"] = chosen["beacon_battery"]
-                        self._bt_battery_cache = int(chosen["beacon_battery"])
-                        self.state["charging"] = bool(chosen.get("beacon_charging", False)) or usb_connected
-                        self.state["battery_source"] = "beacon"
-                        has_live_batt = True
                 elif preferred_mac and any(
                     d["mac"] == preferred_mac and not d.get("is_redmi_neo") for d in devices
                 ):
@@ -1467,14 +2205,63 @@ class RedmiNeoDaemon:
                     if not usb_connected:
                         self.state["finding"] = False
 
-                if usb_connected and not self.state.get("rcsp_connected"):
+                # Battery source priority: live RCSP > kernel/UPower peripheral > BlueZ/beacon > CC/CV estimate
+                if (
+                    self.state.get("rcsp_connected")
+                    and self.state.get("battery") is not None
+                    and not self.state.get("battery_estimated")
+                ):
+                    has_live_batt = True
+                    if usb_connected:
+                        self._record_live_battery_locked(
+                            int(self.state["battery"]), True, "rcsp", usb_dev=usb_dev
+                        )
+                elif usb_connected and kernel_batt is not None:
+                    has_live_batt = True
+                    self._record_live_battery_locked(
+                        int(kernel_batt["battery"]),
+                        bool(kernel_batt.get("charging", True)),
+                        str(kernel_batt["source"]),
+                        usb_dev=usb_dev,
+                        is_full=bool(kernel_batt.get("full", False)),
+                    )
+                elif chosen is not None:
+                    beacon_chg = bool(chosen.get("beacon_charging", False))
+                    if bt_connected and chosen.get("bluez_battery") is not None:
+                        has_live_batt = True
+                        self._record_live_battery_locked(
+                            int(chosen["bluez_battery"]),
+                            beacon_chg or usb_connected,
+                            "bluez",
+                            usb_dev=usb_dev,
+                        )
+                    elif chosen.get("beacon_battery") is not None and (not usb_connected or beacon_chg):
+                        has_live_batt = True
+                        self._record_live_battery_locked(
+                            int(chosen["beacon_battery"]),
+                            beacon_chg or usb_connected,
+                            "beacon",
+                            usb_dev=usb_dev,
+                        )
+                    elif (
+                        usb_connected
+                        and chosen.get("beacon_battery") is not None
+                        and self._bt_battery_cache is None
+                    ):
+                        self._bt_battery_cache = int(chosen["beacon_battery"])
+                        self._bt_battery_estimated = False
+
+                if usb_connected:
                     self.state["charging"] = True
-                    # Do not show stale pre-cable battery % as live while charging over USB-C
                     if not has_live_batt:
-                        if self.state.get("battery") is not None:
-                            self._bt_battery_cache = int(self.state["battery"])
-                        self.state["battery"] = None
-                        self.state["battery_source"] = "usb"
+                        assert usb_dev is not None
+                        self._update_usb_estimated_battery_locked(
+                            usb_dev,
+                            was_usb_connected=was_usb_connected,
+                            is_initial_refresh=is_initial_refresh,
+                        )
+                else:
+                    self._clear_usb_charge_telemetry_locked()
 
                 if not now_connected:
                     self.state["codec"] = None
@@ -1482,8 +2269,15 @@ class RedmiNeoDaemon:
                     self.state["finding"] = False
                     if not (chosen and chosen.get("beacon_battery") is not None):
                         self.state["charging"] = False
-                        if self.state.get("battery_source") in ("usb", "usb_cached"):
+                        if self.state.get("battery") is None and self._bt_battery_cache is not None:
+                            self.state["battery"] = self._bt_battery_cache
+                            self.state["battery_precise"] = float(self._bt_battery_cache)
+                            self.state["battery_estimated"] = self._bt_battery_estimated
+                            self.state["battery_source"] = "cached"
+                        elif self.state.get("battery_source") in ("usb", "usb_cached", "usb_estimated"):
                             self.state["battery_source"] = "cached" if self.state.get("battery") is not None else None
+                        if self.state.get("battery") is not None and self.state.get("battery_precise") is None:
+                            self.state["battery_precise"] = float(self.state["battery"])
                 else:
                     if bt_connected and audio_info is not None:
                         self.state["codec"] = audio_info.get("codec")
@@ -1758,11 +2552,14 @@ class RedmiNeoDaemon:
                 return False
             seq = self._next_seq()
             now = time.monotonic()
-            # A seq slot is reused every 256 frames; drop anything older than 10 s so the
-            # table stays bounded and a recycled seq can never inherit an ancient timestamp.
+            # A seq slot is reused every 256 frames; drop anything older than 10 s and
+            # enforce a hard ceiling of 64 outstanding entries so memory stays bounded.
             if len(self._pending_reads) >= 32:
                 for old_key in [k for k, ts in self._pending_reads.items() if now - ts > 10.0]:
                     del self._pending_reads[old_key]
+            while len(self._pending_reads) >= 64:
+                oldest_key = min(self._pending_reads, key=self._pending_reads.__getitem__)
+                del self._pending_reads[oldest_key]
             key = (session.epoch, seq)
             self._pending_reads[key] = now
         if not self._send_bound(session, build(seq, *args)):
@@ -1835,14 +2632,21 @@ class RedmiNeoDaemon:
                 return
             self.state["rcsp_connected"] = True
             for k, v in updates.items():
+                if k == "battery":
+                    continue
                 if k == "gestures" and isinstance(v, dict):
                     merged = dict(self.state.get("gestures") or DEFAULT_GESTURES)
                     merged.update(v)
                     self.state["gestures"] = merged
                 elif v is not None:
                     self.state[k] = v
-            if "battery" in updates and updates["battery"] is not None:
-                self.state["battery_source"] = "rcsp"
+            if updates.get("battery") is not None:
+                chg = bool(updates.get("charging", self.state.get("charging", False))) or bool(
+                    self.state.get("usb_connected")
+                )
+                self._record_live_battery_locked(int(updates["battery"]), chg, "rcsp")
+            elif "charging" in updates and self.state.get("usb_connected"):
+                self.state["charging"] = True
         self._persist_state(expected_session=session)
         self._notify_subscribers()
 
@@ -1854,6 +2658,7 @@ class RedmiNeoDaemon:
     def _mark_write_seq(self) -> int:
         with self._lock:
             seq = self._next_seq()
+            self._pending_reads.pop((self._rfcomm_epoch, seq), None)
             self._last_write_ts = time.monotonic()
             return seq
 
@@ -2102,8 +2907,12 @@ class RedmiNeoDaemon:
             return None, self._mismatch_response(admitted.mismatch_error)
         has_expected_sink = req.get("expected_sink") is not None
         expected_sink = str(req.get("expected_sink") or "").strip() if has_expected_sink else None
+        if has_expected_sink and not _is_valid_sink_name(expected_sink):
+            return None, self._mismatch_response("Invalid USB audio sink identifier")
         with self._lock:
             sink = str(self.state.get("usb_sink_name") or "").strip()
+            if not _is_valid_sink_name(sink):
+                sink = ""
             usb_ok = bool(self.state.get("usb_connected")) and bool(sink)
             if has_expected_sink and (not expected_sink or not usb_ok or sink != expected_sink):
                 return None, self._mismatch_response("Displayed USB audio device changed — action cancelled")
@@ -2194,6 +3003,9 @@ class RedmiNeoDaemon:
         admitted = self._admit_operation(req)
 
         if cmd == "state":
+            if req.get("live_charge"):
+                self.refresh_bluez(force_codec=False, min_interval=5.0)
+                return self._snapshot_state()
             fresh = bool(req.get("fresh"))
             self.refresh_bluez(force_codec=fresh, min_interval=0.8 if fresh else 2.5)
             return self._snapshot_state()
@@ -2465,7 +3277,12 @@ class RedmiNeoDaemon:
         if cmd == "eq-bands":
             raw_bands = req.get("bands")
             if isinstance(raw_bands, list) and len(raw_bands) == 10:
-                bands = [max(protocol.EQ_GAIN_MIN, min(protocol.EQ_GAIN_MAX, int(round(float(x))))) for x in raw_bands]
+                bands: list[int] = []
+                for x in raw_bands:
+                    fx = _parse_finite_float(x)
+                    if fx is None:
+                        return self._mismatch_response("EQ band gains must be finite numbers")
+                    bands.append(max(protocol.EQ_GAIN_MIN, min(protocol.EQ_GAIN_MAX, int(round(fx)))))
 
                 def _plan_eq_bands() -> tuple[dict[str, Any], list[tuple[bytes, float]], Any]:
                     frames = [
@@ -2558,8 +3375,11 @@ class RedmiNeoDaemon:
             if err_resp is not None:
                 return err_resp
             if sink and "volume" in req:
-                pct = max(0, min(100, int(round(float(req["volume"])))))
-                proc = _run_cmd(["pactl", "set-sink-volume", sink, f"{pct}%"], timeout=1.5)
+                vol_f = _parse_finite_float(req["volume"])
+                if vol_f is None:
+                    return self._mismatch_response("Volume must be a finite number")
+                pct = max(0, min(100, int(round(vol_f))))
+                proc = _run_cmd(["pactl", "--", "set-sink-volume", sink, f"{pct}%"], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
                     updated = False
                     with self._lock:
@@ -2580,7 +3400,7 @@ class RedmiNeoDaemon:
                     cur_muted = bool(self.state.get("usb_muted", False))
                 val = req.get("muted")
                 arg = ("1" if bool(val) else "0") if val is not None else "toggle"
-                proc = _run_cmd(["pactl", "set-sink-mute", sink, arg], timeout=1.5)
+                proc = _run_cmd(["pactl", "--", "set-sink-mute", sink, arg], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
                     updated = False
                     with self._lock:
@@ -2597,7 +3417,7 @@ class RedmiNeoDaemon:
             if err_resp is not None:
                 return err_resp
             if sink:
-                proc = _run_cmd(["pactl", "set-default-sink", sink], timeout=1.5)
+                proc = _run_cmd(["pactl", "--", "set-default-sink", sink], timeout=1.5)
                 if proc is not None and proc.returncode == 0:
                     updated = False
                     with self._lock:
@@ -2607,6 +3427,77 @@ class RedmiNeoDaemon:
                             updated = True
                     if updated:
                         self._notify_subscribers()
+            return self._snapshot_state()
+
+        if cmd == "usb-battery":
+            if admitted.mismatch_error is not None:
+                return self._mismatch_response(admitted.mismatch_error)
+            if req.get("expected_sink") is not None:
+                _sink, err_resp = self._resolve_usb_sink(req, admitted)
+                if err_resp is not None:
+                    return err_resp
+            pct: int | None = None
+            if "battery" in req:
+                batt_f = _parse_finite_float(req["battery"])
+                if batt_f is not None:
+                    cand = int(round(batt_f))
+                    if 0 <= cand <= 100:
+                        pct = cand
+            if pct is None:
+                with self._lock:
+                    self.state["error"] = "Battery percentage must be between 0 and 100"
+                self._notify_subscribers()
+                return self._snapshot_state()
+            with self._lock:
+                now_wall = int(time.time())
+                now_mono = time.monotonic()
+                self._bt_battery_cache = pct
+                self._bt_battery_estimated = True
+                self._last_live_battery_ts = now_wall
+                if self.state.get("usb_connected"):
+                    u_dev = self._last_usb_dev or {}
+                    conn_ms = u_dev.get("connected_duration_ms")
+                    if (
+                        conn_ms is not None
+                        and isinstance(u_dev.get("sysfs_path"), str)
+                        and os.path.exists(str(u_dev["sysfs_path"]))
+                    ):
+                        fresh_ms = _read_usb_connected_duration_ms(Path(str(u_dev["sysfs_path"])))
+                        if fresh_ms is not None:
+                            conn_ms = fresh_ms
+                    anchor_ms = int(conn_ms) if conn_ms is not None else 0
+                    self._usb_session = {
+                        "serial": str(u_dev.get("serial") or "").strip(),
+                        "mac": str(self.state.get("mac") or "").strip().upper(),
+                        "anchor_battery": pct,
+                        "anchor_connected_ms": anchor_ms,
+                        "anchor_wall": now_wall,
+                    }
+                    self._usb_session_anchor_mono = now_mono
+                    self._usb_session_last_ms = conn_ms
+                    est = protocol.estimate_usb_charging(pct, 0, u_dev.get("max_power"))
+                    for key in (
+                        "battery",
+                        "battery_precise",
+                        "battery_estimated",
+                        "battery_source",
+                        "usb_charge_anchor",
+                        "usb_charge_gain",
+                        "usb_charge_gain_precise",
+                        "usb_charge_minutes",
+                        "usb_charge_seconds",
+                        "usb_charge_eta_minutes",
+                        "usb_charge_full",
+                    ):
+                        self.state[key] = est[key]
+                else:
+                    self.state["battery"] = pct
+                    self.state["battery_precise"] = float(pct)
+                    self.state["battery_estimated"] = True
+                    self.state["battery_source"] = "cached"
+                self.state["error"] = None
+            self._persist_state()
+            self._notify_subscribers()
             return self._snapshot_state()
 
         if cmd == "quit":
@@ -2619,6 +3510,7 @@ class RedmiNeoDaemon:
 # ── Unix Socket Server Loop & Kernel Uevent Listener ──
 
 _SUBSCRIBER_SEM = threading.BoundedSemaphore(8)
+_IPC_CLIENT_SEM = threading.BoundedSemaphore(16)
 
 
 def _run_subscriber_session(
@@ -2633,9 +3525,10 @@ def _run_subscriber_session(
         fresh = bool(init_req.get("fresh"))
         daemon.refresh_bluez(force_codec=fresh, min_interval=0.8 if fresh else 2.5)
         init_snap = daemon._snapshot_state()
-        if "gen" in init_req:
-            init_snap["gen"] = init_req["gen"]
-        if not sub.send_bytes((json.dumps(init_snap, separators=(",", ":")) + "\n").encode("utf-8")):
+        init_gen = _extract_valid_gen(init_req)
+        if init_gen is not None:
+            init_snap["gen"] = init_gen
+        if not sub.send_bytes(_dumps_json_line(init_snap)):
             return
         daemon.add_subscriber(sub)
 
@@ -2646,7 +3539,7 @@ def _run_subscriber_session(
             text = raw_line.decode("utf-8", errors="replace").strip()
             if not text:
                 return True
-            cmd_req = json.loads(text)
+            cmd_req = _loads_strict_json(text)
             if not isinstance(cmd_req, dict):
                 cmd_req = {"cmd": "state"}
             if cmd_req.get("cmd") == "subscribe":
@@ -2657,9 +3550,10 @@ def _run_subscriber_session(
                     resp = daemon.handle_command(cmd_req)
                 finally:
                     _ACTIVE_SUB.sub = None
-            if "gen" in cmd_req:
-                resp["gen"] = cmd_req["gen"]
-            return sub.send_bytes((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+            req_gen = _extract_valid_gen(cmd_req)
+            if req_gen is not None:
+                resp["gen"] = req_gen
+            return sub.send_bytes(_dumps_json_line(resp))
 
         while not daemon._stop_event.is_set():
             while True:
@@ -2672,7 +3566,7 @@ def _run_subscriber_session(
                     if not _process_line(raw_line):
                         return
                 except Exception as exc:
-                    err_line = (json.dumps({"error": str(exc)}) + "\n").encode("utf-8")
+                    err_line = _dumps_json_line({"error": str(exc)})
                     if not sub.send_bytes(err_line):
                         return
             try:
@@ -2680,7 +3574,7 @@ def _run_subscriber_session(
                 if not chunk:
                     break
                 buf.extend(chunk)
-                if len(buf) > 65536:
+                if len(buf) > MAX_IPC_LINE_BYTES:
                     break
             except socket.timeout:
                 continue
@@ -2688,10 +3582,7 @@ def _run_subscriber_session(
                 break
     finally:
         daemon.remove_subscriber(sub)
-        try:
-            conn.close()
-        except Exception:
-            pass
+        sub.close()
         _SUBSCRIBER_SEM.release()
 
 
@@ -2728,7 +3619,9 @@ def _watch_kernel_uevents(daemon: RedmiNeoDaemon) -> None:
             time.sleep(0.15)
             nl_sock.settimeout(0.0)
             try:
-                while True:
+                for _ in range(128):
+                    if daemon._stop_event.is_set():
+                        break
                     nl_sock.recv(8192)
             except (BlockingIOError, OSError):
                 pass
@@ -2743,32 +3636,42 @@ def _watch_kernel_uevents(daemon: RedmiNeoDaemon) -> None:
             pass
 
 
-def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon) -> None:
+def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon, release_sem: bool = False) -> None:
     transferred = False
     try:
         if not verify_peer_uid(conn):
             return
-        conn.settimeout(2.0)
-        raw = b""
-        while len(raw) < 65536:
-            chunk = conn.recv(4096)
+        raw = bytearray()
+        has_newline = False
+        deadline = time.monotonic() + 2.5
+        while len(raw) < MAX_IPC_LINE_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            conn.settimeout(remaining)
+            chunk = conn.recv(min(4096, MAX_IPC_LINE_BYTES - len(raw)))
             if not chunk:
                 break
-            raw += chunk
-            if b"\n" in raw:
+            raw.extend(chunk)
+            if b"\n" in chunk:
+                has_newline = True
                 break
         if not raw:
             return
-        first_line_bytes, _, tail = raw.partition(b"\n")
+        if not has_newline and len(raw) >= MAX_IPC_LINE_BYTES:
+            conn.settimeout(0.5)
+            conn.sendall(_dumps_json_line({"error": "Request exceeds maximum line size"}))
+            return
+        first_line_bytes, _, tail = bytes(raw).partition(b"\n")
         line = first_line_bytes.decode("utf-8", errors="replace").strip()
-        req = json.loads(line) if line else {"cmd": "state"}
+        req = _loads_strict_json(line) if line else {"cmd": "state"}
         if not isinstance(req, dict):
             req = {"cmd": "state"}
 
         if req.get("cmd") == "subscribe":
             if not _SUBSCRIBER_SEM.acquire(blocking=False):
-                err_payload = (json.dumps({"error": "Too many subscribers"}) + "\n").encode("utf-8")
-                conn.sendall(err_payload)
+                conn.settimeout(0.5)
+                conn.sendall(_dumps_json_line({"error": "Too many subscribers"}))
                 return
             try:
                 t = threading.Thread(
@@ -2785,14 +3688,15 @@ def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon) -> None:
                 raise
 
         resp = daemon.handle_command(req)
-        if "gen" in req:
-            resp["gen"] = req["gen"]
-        out = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
-        conn.sendall(out)
+        req_gen = _extract_valid_gen(req)
+        if req_gen is not None:
+            resp["gen"] = req_gen
+        conn.settimeout(1.0)
+        conn.sendall(_dumps_json_line(resp))
     except Exception as exc:
         try:
-            err_payload = json.dumps({"error": str(exc)}) + "\n"
-            conn.sendall(err_payload.encode("utf-8"))
+            conn.settimeout(0.5)
+            conn.sendall(_dumps_json_line({"error": str(exc)}))
         except Exception:
             pass
     finally:
@@ -2801,6 +3705,8 @@ def _handle_client(conn: socket.socket, daemon: RedmiNeoDaemon) -> None:
                 conn.close()
             except Exception:
                 pass
+        if release_sem:
+            _IPC_CLIENT_SEM.release()
 
 
 def _code_mtimes() -> tuple[int, int]:
@@ -2819,12 +3725,16 @@ def run_server() -> int:
     except Exception:
         pass
     sock_path = runtime_socket_path()
-    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    _safe_mkdir(sock_path.parent)
     lock_path = sock_path.with_suffix(".lock")
 
-    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     lock_fd = os.open(str(lock_path), lock_flags, 0o600)
     try:
+        st_lock = os.fstat(lock_fd)
+        if not stat.S_ISREG(st_lock.st_mode) or st_lock.st_uid != os.getuid():
+            os.close(lock_fd)
+            return 1
         os.fchmod(lock_fd, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -2834,13 +3744,21 @@ def run_server() -> int:
         os.close(lock_fd)
         return 1
 
-    # Remove any stale socket from a previously crashed instance now that we hold the lock
-    if sock_path.exists():
-        try:
-            if not sock_path.is_symlink():
-                sock_path.unlink()
-        except OSError:
-            pass
+    # Remove any stale socket or dangling symlink now that we hold the lock
+    try:
+        st_sock = os.lstat(sock_path)
+    except FileNotFoundError:
+        st_sock = None
+    if st_sock is not None:
+        if stat.S_ISSOCK(st_sock.st_mode) or stat.S_ISLNK(st_sock.st_mode):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                os.close(lock_fd)
+                return 1
+        else:
+            os.close(lock_fd)
+            return 1
 
     boot_mtimes = _code_mtimes()
     daemon = RedmiNeoDaemon()
@@ -2876,19 +3794,33 @@ def run_server() -> int:
     uevent_thread.start()
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="redmid-ipc")
+    bg_refresh_lock = threading.Lock()
+
+    def _run_bg_refresh(interval: float) -> None:
+        try:
+            daemon.refresh_bluez(False, interval)
+        finally:
+            bg_refresh_lock.release()
+
     last_mtime_check = time.monotonic()
     last_bg_refresh = last_mtime_check
     try:
         while not daemon._stop_event.is_set():
             try:
                 conn, _ = server.accept()
-                try:
-                    executor.submit(_handle_client, conn, daemon)
-                except RuntimeError:
+                if not _IPC_CLIENT_SEM.acquire(blocking=False):
                     try:
-                        conn.close()
+                        conn.settimeout(0.2)
+                        conn.sendall(_dumps_json_line({"error": "Server busy"}))
                     except Exception:
                         pass
+                    RedmiNeoDaemon._close_socket_safely(conn)
+                else:
+                    try:
+                        executor.submit(_handle_client, conn, daemon, True)
+                    except RuntimeError:
+                        _IPC_CLIENT_SEM.release()
+                        RedmiNeoDaemon._close_socket_safely(conn)
             except socket.timeout:
                 pass
             except KeyboardInterrupt:
@@ -2902,25 +3834,33 @@ def run_server() -> int:
                     daemon._stop_event.set()
                     break
 
-            bg_interval = 8.0 if (daemon.state.get("connected") or daemon.has_subscribers()) else 15.0
+            if daemon.state.get("usb_connected") and daemon.has_subscribers():
+                bg_interval = 3.0
+            elif daemon.state.get("connected") or daemon.has_subscribers():
+                bg_interval = 8.0
+            else:
+                bg_interval = 15.0
             if now - last_bg_refresh >= bg_interval:
                 last_bg_refresh = now
-                try:
-                    executor.submit(daemon.refresh_bluez, False, bg_interval - 1.0)
-                except RuntimeError:
-                    pass
+                if bg_refresh_lock.acquire(blocking=False):
+                    try:
+                        executor.submit(_run_bg_refresh, max(5.0, bg_interval - 1.0))
+                    except RuntimeError:
+                        bg_refresh_lock.release()
     finally:
         daemon._stop_event.set()
         daemon._close_rfcomm()
+        daemon.close_all_subscribers()
         executor.shutdown(wait=False, cancel_futures=True)
         try:
             server.close()
         except Exception:
             pass
         try:
-            if sock_path.exists() and not sock_path.is_symlink():
-                sock_path.unlink()
-        except Exception:
+            st_end = os.lstat(sock_path)
+            if stat.S_ISSOCK(st_end.st_mode):
+                os.unlink(sock_path)
+        except OSError:
             pass
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
